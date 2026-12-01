@@ -40,7 +40,7 @@ final class NetEaseState<Value: Decodable> {
         self.accepts = accepts
     }
 
-    func read() -> (Value, Data)? {
+    func read(force: Bool = false) -> (Value, Data)? {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: Self.root, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
         let candidates = files.compactMap { url -> (URL, Date, Int)? in
@@ -50,7 +50,7 @@ final class NetEaseState<Value: Decodable> {
             return (url, date, size)
         }.sorted { $0.1 > $1.1 }
 
-        for (file, date, size) in candidates where filesRead[file] != date && date >= newestPlaybackWrite {
+        for (file, date, size) in candidates where (force || filesRead[file] != date) && date >= newestPlaybackWrite {
             guard let handle = try? FileHandle(forReadingFrom: file) else { continue }
             defer { try? handle.close() }
             let start = max(0, (size / 32_768 - 8) * 32_768)
@@ -569,6 +569,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(withTitle: "在 Touch Bar 显示", action: #selector(reopenPanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "刷新状态", action: #selector(refreshStatus(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "校准歌词中轴…", action: #selector(startCalibration), keyEquivalent: "").target = self
         menu.addItem(withTitle: "收起 Touch Bar 歌词", action: #selector(hidePanel), keyEquivalent: "").target = self
         menu.addItem(.separator())
@@ -1069,25 +1070,64 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func refreshPlayMode() {
-        guard !demo, player == .netEase, showsMusicOptions, modeButton != nil, !readingPlayMode else { return }
-        readingPlayMode = true
+    @objc private func refreshStatus(_ sender: NSMenuItem) {
+        guard !demo else { return }
+        if player == .music {
+            sender.title = "正在刷新状态…"
+            sender.isEnabled = false
+            refreshMusic(manual: sender)
+            return
+        }
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.163music").isEmpty else {
+            finishStatusRefresh(sender, mode: nil)
+            return
+        }
+        sender.title = "正在刷新状态…"
+        sender.isEnabled = false
+        refreshPlayerMenu()
+        refreshPlayMode(manual: sender)
+    }
+
+    private func finishStatusRefresh(_ item: NSMenuItem, mode: PlayMode?) {
+        let feedback = mode.map { "刷新状态（已读回：\($0.title)）" } ?? "刷新状态（未读到模式）"
+        item.title = feedback
+        item.isEnabled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak item] in
+            if item?.title == feedback { item?.title = "刷新状态" }
+        }
+    }
+
+    private var visiblePlayMode: PlayMode? { requestedPlayMode ?? selectedPlayMode }
+
+    private func refreshPlayMode(manual: NSMenuItem? = nil) {
+        let force = manual != nil
+        guard !demo, player == .netEase,
+              force || (!readingPlayMode && ((showsMusicOptions && modeButton != nil) || requestedPlayMode != nil)) else { return }
+        if !force { readingPlayMode = true }
         lastModeRead = ProcessInfo.processInfo.systemUptime
+        let request = playModeRequest
         modeReads.async { [weak self] in
             guard let self else { return }
-            let mode = self.modeReader.read().flatMap { PlayMode(rawValue: $0.0.playingMode) }
+            let mode = self.modeReader.read(force: force).flatMap { PlayMode(rawValue: $0.0.playingMode) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.readingPlayMode = false
+                if let manual {
+                    self.finishStatusRefresh(manual, mode: self.player == .netEase ? mode : nil)
+                } else {
+                    self.readingPlayMode = false
+                }
                 guard self.player == .netEase else { return }
-                let previouslyShown = self.selectedPlayMode
+                let previouslyShown = self.visiblePlayMode
                 if let mode { self.selectedPlayMode = mode }
-                if let deadline = self.playModeConfirmationDeadline,
-                   self.selectedPlayMode == self.requestedPlayMode || ProcessInfo.processInfo.systemUptime >= deadline {
+                let confirmedOrExpired = self.playModeConfirmationDeadline.map {
+                    self.selectedPlayMode == self.requestedPlayMode || ProcessInfo.processInfo.systemUptime >= $0
+                } ?? false
+                let manualCorrection = force && mode != nil && self.playModeConfirmationDeadline != nil
+                if request == self.playModeRequest && (manualCorrection || confirmedOrExpired) {
                     self.requestedPlayMode = nil
                     self.playModeConfirmationDeadline = nil
                 }
-                if previouslyShown != self.selectedPlayMode {
+                if previouslyShown != self.visiblePlayMode {
                     self.updatePlayerGlyphs()
                 }
             }
@@ -1102,7 +1142,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         } else {
             likeButton?.setGlyph("heart", label: "喜欢歌曲")
         }
-        let visibleMode = player == .music ? (requestedPlayMode ?? selectedPlayMode) : selectedPlayMode
+        let visibleMode = visiblePlayMode
         modeButton?.setGlyph(visibleMode?.symbol ?? "ellipsis", label: visibleMode?.title ?? "正在读取播放模式")
     }
 
@@ -1231,26 +1271,45 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func refreshMusic() {
-        guard usesMusic, !readingMusic else { return }
+    private func refreshMusic(manual: NSMenuItem? = nil) {
+        let force = manual != nil
+        guard usesMusic, !readingMusic || force else {
+            if let manual { finishStatusRefresh(manual, mode: nil) }
+            return
+        }
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty else {
             music = nil
             musicEmbeddedLyrics = ""
+            if let manual { finishStatusRefresh(manual, mode: nil) }
             return
         }
         let priorID = music?.id
-        readingMusic = true
+        let request = playModeRequest
+        if !force { readingMusic = true }
         playerCommands.async { [weak self] in
             let snapshot = LyricsMusicPermission(false) == noErr
                 ? LyricsReadMusicState(priorID).flatMap(MusicSnapshot.init) : nil
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.readingMusic = false
+                if let manual {
+                    self.finishStatusRefresh(manual, mode: self.usesMusic ? snapshot?.mode : nil)
+                } else {
+                    self.readingMusic = false
+                }
                 guard self.usesMusic else { return }
+                let previous = self.visiblePlayMode
                 self.music = snapshot
                 if let text = snapshot?.embeddedLyrics { self.musicEmbeddedLyrics = text }
-                self.lastStateRead = -Double.infinity
-                self.updatePlayback(at: ProcessInfo.processInfo.systemUptime, pollMusic: false)
+                if force && self.player == .music && snapshot?.mode != nil && request == self.playModeRequest {
+                    self.requestedPlayMode = nil
+                    self.playModeConfirmationDeadline = nil
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                self.updatePlayback(at: now, pollMusic: false)
+                if force {
+                    if previous != self.visiblePlayMode { self.updatePlayerGlyphs() }
+                    self.renderLyrics(at: now)
+                }
             }
         }
     }
@@ -1291,7 +1350,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         if let music,
            (music.playing && (!active || front == "com.apple.Music" || (player == .music && front != "com.netease.163music"))) ||
             (!active && (player == .music || !netEaseRunning)) {
+            let previousMode = visiblePlayMode
             let changed = player != .music || playing != music.playing || liked != music.liked || selectedPlayMode != music.mode
+            if player != .music {
+                playModeRequest += 1
+                requestedPlayMode = nil
+                playModeConfirmationDeadline = nil
+            }
             player = .music
             anchor = music.position
             anchorTime = music.sampledAt
@@ -1309,7 +1374,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                 songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics))
                 if songLyrics.ordinary.isEmpty && usesOnlineLyrics { loadMusicLyrics(music) }
             }
-            if changed { updatePlayerGlyphs() }
+            if changed || previousMode != visiblePlayMode { updatePlayerGlyphs() }
             return
         }
         let playerChanged = player != .netEase
@@ -1318,6 +1383,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             menuPlaying = netEaseMenuPlaying
             liked = false
             selectedPlayMode = nil
+            playModeRequest += 1
             requestedPlayMode = nil
             playModeConfirmationDeadline = nil
             lastModeRead = -Double.infinity
