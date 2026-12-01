@@ -417,6 +417,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private var panel: NSTouchBar?
     private var touchBarAvailable = true
     private var timer: Timer?
+    private var netEaseTimer: Timer?
     private var signals: [DispatchSourceSignal] = []
     private var request: URLSessionDataTask?
     private var currentID: String?
@@ -491,6 +492,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private var controlStripState: ControlStripState?
     private var controlStripTimer: Timer?
     private let playerCommands = DispatchQueue(label: "local.touchbar-lyrics.player-commands")
+    private let modeReads = DispatchQueue(label: "local.touchbar-lyrics.mode-reads")
     private enum Adjustment { case brightness, volume }
     private var adjustment: Adjustment?
     private var hidden = false
@@ -615,11 +617,18 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             }
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        if !demo {
+            let controlsTimer = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in self?.syncNetEaseControls() }
+            controlsTimer.tolerance = 0.02
+            netEaseTimer = controlsTimer
+            RunLoop.main.add(controlsTimer, forMode: .common)
+        }
         tick()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        netEaseTimer?.invalidate()
         stopControlStripTimer()
         request?.cancel()
         dismiss()
@@ -776,6 +785,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
 
     @objc private func activeAppChanged() {
         updateLoginMenu()
+        refreshPlayerMenu()
         if netEaseIsFrontmost && calibrationOffset == nil {
             controlStripState = nil
             if panel != nil { dismiss() }
@@ -1060,24 +1070,24 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     }
 
     private func refreshPlayMode() {
-        guard !demo, player == .netEase, modeButton != nil, !readingPlayMode else { return }
+        guard !demo, player == .netEase, showsMusicOptions, modeButton != nil, !readingPlayMode else { return }
         readingPlayMode = true
         lastModeRead = ProcessInfo.processInfo.systemUptime
-        playerCommands.async { [weak self] in
+        modeReads.async { [weak self] in
             guard let self else { return }
             let mode = self.modeReader.read().flatMap { PlayMode(rawValue: $0.0.playingMode) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readingPlayMode = false
                 guard self.player == .netEase else { return }
-                let previouslyShown = self.requestedPlayMode ?? self.selectedPlayMode
+                let previouslyShown = self.selectedPlayMode
                 if let mode { self.selectedPlayMode = mode }
                 if let deadline = self.playModeConfirmationDeadline,
                    self.selectedPlayMode == self.requestedPlayMode || ProcessInfo.processInfo.systemUptime >= deadline {
                     self.requestedPlayMode = nil
                     self.playModeConfirmationDeadline = nil
                 }
-                if previouslyShown != (self.requestedPlayMode ?? self.selectedPlayMode) {
+                if previouslyShown != self.selectedPlayMode {
                     self.updatePlayerGlyphs()
                 }
             }
@@ -1092,8 +1102,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         } else {
             likeButton?.setGlyph("heart", label: "喜欢歌曲")
         }
-        let visibleMode = requestedPlayMode ?? selectedPlayMode
-        modeButton?.setGlyph(visibleMode?.symbol ?? "repeat", label: visibleMode?.title ?? "播放模式")
+        let visibleMode = player == .music ? (requestedPlayMode ?? selectedPlayMode) : selectedPlayMode
+        modeButton?.setGlyph(visibleMode?.symbol ?? "ellipsis", label: visibleMode?.title ?? "正在读取播放模式")
     }
 
     private func refreshPlayerMenu() {
@@ -1102,6 +1112,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         lastMenuRead = ProcessInfo.processInfo.systemUptime
         playerCommands.async { [weak self] in
             let state = LyricsReadPlayerMenuState()
+            let sampledAt = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readingPlayerMenu = false
@@ -1111,13 +1122,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                 self.netEaseMenuPlaying = state.playing == .unknown ? nil : state.playing == .on
                 self.menuPlaying = self.netEaseMenuPlaying
                 self.liked = state.liked == .on
-                if self.menuPlaying != wasPlaying || self.liked != wasLiked {
+                let playbackChanged = self.netEaseMenuPlaying.map { $0 != self.playing } ?? false
+                if playbackChanged, let playing = self.netEaseMenuPlaying {
+                    self.setPlaybackRunning(playing, at: sampledAt)
+                    self.renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+                } else if self.menuPlaying != wasPlaying || self.liked != wasLiked {
                     self.updatePlayerGlyphs()
                 }
-                if let playing = self.netEaseMenuPlaying {
-                    self.setPlaybackRunning(playing, at: ProcessInfo.processInfo.systemUptime)
-                }
-                self.renderLyrics(at: ProcessInfo.processInfo.systemUptime)
             }
         }
     }
@@ -1158,10 +1169,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             if !success {
                 NSLog("NetEase menu did not accept playback control %ld", command.rawValue)
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 completion?(success)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.refreshPlayerMenu()
             }
         }
@@ -1328,15 +1337,20 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         if !lyricsAttempted, let id = currentID { loadLyrics(id) }
     }
 
-    private func tick() {
+    private func syncNetEaseControls() {
+        guard player == .netEase else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastMenuRead >= 0.8 {
+        let menuInterval = panel == nil ? 0.55 : 0.09
+        if now - lastMenuRead >= menuInterval {
             refreshPlayerMenu()
         }
-        let modeReadInterval = playModeConfirmationDeadline == nil ? 0.75 : 0.25
-        if now - lastModeRead >= modeReadInterval {
+        if now - lastModeRead >= 0.09 {
             refreshPlayMode()
         }
+    }
+
+    private func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
         if !demo && now - lastStateRead >= 0.8 {
             updatePlayback(at: now)
         }
