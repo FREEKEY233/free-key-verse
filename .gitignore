@@ -1,0 +1,7 @@
+/NetEaseLocal.h
+/NativeSymbols/
+/*.app
+/build/
+/handoff*.md
+/*.png
+.DS_Store

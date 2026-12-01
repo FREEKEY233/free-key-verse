@@ -1,0 +1,406 @@
+#import "Support.h"
+#import <ApplicationServices/ApplicationServices.h>
+#import <CommonCrypto/CommonCryptor.h>
+#import <CoreAudio/CoreAudio.h>
+#import <AudioToolbox/AudioHardwareService.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ScriptingBridge/ScriptingBridge.h>
+#import <dlfcn.h>
+
+#if __has_include("NetEaseLocal.h")
+#import "NetEaseLocal.h"
+#endif
+
+@interface NSTouchBar (LyricsSystemModal)
++ (void)presentSystemModalTouchBar:(NSTouchBar *)bar placement:(NSInteger)placement
+           systemTrayItemIdentifier:(nullable NSTouchBarItemIdentifier)identifier;
++ (void)dismissSystemModalTouchBar:(NSTouchBar *)bar;
+@end
+BOOL LyricsShowBar(NSTouchBar *bar) {
+    if (![NSTouchBar respondsToSelector:@selector(presentSystemModalTouchBar:placement:systemTrayItemIdentifier:)] ||
+        ![NSTouchBar respondsToSelector:@selector(dismissSystemModalTouchBar:)])
+        return NO;
+    [NSTouchBar presentSystemModalTouchBar:bar placement:1 systemTrayItemIdentifier:nil];
+    return YES;
+}
+
+void LyricsHideBar(NSTouchBar *bar) {
+    [NSTouchBar dismissSystemModalTouchBar:bar];
+}
+
+// Selectors defined in Music.app's scripting dictionary, using Scripting Bridge.
+@interface SBApplication (LyricsMusic)
+- (OSType)playerState;
+- (double)playerPosition;
+- (SBObject *)currentTrack;
+- (BOOL)shuffleEnabled;
+- (void)setShuffleEnabled:(BOOL)enabled;
+- (OSType)songRepeat;
+- (void)setSongRepeat:(OSType)mode;
+- (void)playpause;
+- (void)nextTrack;
+- (void)previousTrack;
+@end
+
+static NSString * const musicID = @"com.apple.Music";
+
+static NSString *musicTrackText(SBObject *track, AEKeyword property) {
+    id value = [[track propertyWithCode:property] get];
+    return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+static NSNumber *musicTrackNumber(SBObject *track, AEKeyword property) {
+    id value = [[track propertyWithCode:property] get];
+    return [value isKindOfClass:NSNumber.class] ? value : @0;
+}
+
+static SBApplication *runningMusic(void) {
+    NSRunningApplication *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:musicID].firstObject;
+    if (!running || running.isTerminated) return nil;
+    SBApplication *music = [SBApplication applicationWithProcessIdentifier:running.processIdentifier];
+    music.timeout = 60; // Apple event timeout in ticks.
+    return music;
+}
+
+OSStatus LyricsMusicPermission(BOOL prompt) {
+    const char *identifier = musicID.UTF8String;
+    AEDesc target = {typeNull, NULL};
+    OSStatus result = AECreateDesc(typeApplicationBundleID, identifier, (Size)strlen(identifier), &target);
+    if (result != noErr) return result;
+    result = AEDeterminePermissionToAutomateTarget(&target, typeWildCard, typeWildCard, prompt);
+    AEDisposeDesc(&target);
+    return result;
+}
+
+NSDictionary<NSString *, id> *LyricsReadMusicState(NSString *knownTrack) {
+    SBApplication *music = runningMusic();
+    if (!music) return nil;
+    OSType state = music.playerState;
+    if (state != 'kPSP' && state != 'kPSp') return nil;
+    SBObject *track = music.currentTrack;
+    NSString *title = musicTrackText(track, 'pnam');
+    if (!title.length) return nil;
+    NSString *artist = musicTrackText(track, 'pArt');
+    NSString *album = musicTrackText(track, 'pAlb');
+    double duration = musicTrackNumber(track, 'pDur').doubleValue;
+    NSString *identifier = [NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%.1f",
+                            musicTrackText(track, 'pPIS'), title, artist, album, duration];
+    OSType repeatMode = music.songRepeat;
+    NSMutableDictionary *data = [@{
+        @"id": identifier, @"title": title, @"artist": artist, @"album": album,
+        @"duration": @(duration), @"position": @(music.playerPosition),
+        @"playing": @(state == 'kPSP'), @"liked": musicTrackNumber(track, 'pLov'),
+        @"mode": music.shuffleEnabled ? @"playRandom" :
+            repeatMode == 'kAll' ? @"playCycle" : repeatMode == 'kRp1' ? @"playOneCycle" : @"playOrder",
+    } mutableCopy];
+    if (![identifier isEqualToString:knownTrack]) data[@"lyrics"] = musicTrackText(track, 'pLyr');
+    return data;
+}
+
+BOOL LyricsSendMusicCommand(LyricsPlayerCommand command) {
+    SBApplication *music = runningMusic();
+    if (!music) return NO;
+    switch (command) {
+        case LyricsPlayerCommandPrevious: [music previousTrack]; break;
+        case LyricsPlayerCommandTogglePlayback: [music playpause]; break;
+        case LyricsPlayerCommandNext: [music nextTrack]; break;
+        case LyricsPlayerCommandLike: {
+            SBObject *track = music.currentTrack;
+            if (!track) return NO;
+            SBObject *favorite = [track propertyWithCode:'pLov'];
+            id value = [favorite get];
+            if (![value isKindOfClass:NSNumber.class]) return NO;
+            [favorite setTo:@(![value boolValue])];
+            return favorite.lastError == nil;
+        }
+        case LyricsPlayerCommandOrder: music.shuffleEnabled = NO; music.songRepeat = 'kRpO'; break;
+        case LyricsPlayerCommandRepeatAll: music.shuffleEnabled = NO; music.songRepeat = 'kAll'; break;
+        case LyricsPlayerCommandRepeatOne: music.shuffleEnabled = NO; music.songRepeat = 'kRp1'; break;
+        case LyricsPlayerCommandShuffle: music.songRepeat = 'kRpO'; music.shuffleEnabled = YES; break;
+    }
+    return music.lastError == nil;
+}
+
+static void *touchBarFramework(void) {
+    static void *library;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        library = dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation", RTLD_LAZY);
+    });
+    return library;
+}
+
+BOOL LyricsControlStripIsExpanded(void) {
+    void *library = touchBarFramework();
+    if (!library) return NO;
+    bool (*isVisible)(NSInteger) = dlsym(library, "DFRPlacementIsVisible");
+    return isVisible && isVisible(4);
+}
+
+BOOL LyricsExpandControlStrip(void) {
+    void *library = touchBarFramework();
+    if (!library) return NO;
+    bool (*isVisible)(NSInteger) = dlsym(library, "DFRPlacementIsVisible");
+    CGRect (*rectForPlacement)(NSInteger) = dlsym(library, "DFRGetScreenRectForPlacement");
+    void (*post)(NSEventType, CGPoint) = dlsym(library, "DFRFoundationPostEventWithMouseActivity");
+    if (!isVisible || !rectForPlacement || !post || !isVisible(1) || isVisible(4)) return NO;
+
+    // The first button is the native expand arrow in this Mac's compact strip.
+    // If the system reports a different placement, leave its controls alone.
+    CGRect rect = rectForPlacement(1);
+    if (!CGRectEqualToRect(rect, CGRectMake(756, 0, 248, 30))) return NO;
+    CGPoint arrow = CGPointMake(CGRectGetMinX(rect) + 23, CGRectGetMidY(rect));
+    post(NSEventTypeLeftMouseDown, arrow);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        post(NSEventTypeLeftMouseUp, arrow);
+    });
+    return YES;
+}
+
+static id accessibilityValue(AXUIElementRef element, CFStringRef attribute) {
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, attribute, &value) != kAXErrorSuccess) return nil;
+    return CFBridgingRelease(value);
+}
+
+static NSArray *playerControlItems(NSBundle **bundle) {
+    if (!AXIsProcessTrusted()) return nil;
+    NSRunningApplication *player = [NSRunningApplication
+        runningApplicationsWithBundleIdentifier:@"com.netease.163music"].firstObject;
+    if (!player.bundleURL) return nil;
+    *bundle = [NSBundle bundleWithURL:player.bundleURL];
+    AXUIElementRef application = AXUIElementCreateApplication(player.processIdentifier);
+    AXUIElementSetMessagingTimeout(application, 1.0f);
+    id menuBar = accessibilityValue(application, kAXMenuBarAttribute);
+    CFRelease(application);
+    if (!menuBar) return nil;
+    for (id item in accessibilityValue((__bridge AXUIElementRef)menuBar, kAXChildrenAttribute)) {
+        AXUIElementRef menuItem = (__bridge AXUIElementRef)item;
+        NSString *title = accessibilityValue(menuItem, kAXTitleAttribute);
+        if (![title isEqualToString:@"控制"] && ![title isEqualToString:@"Control"] &&
+            ![title isEqualToString:@"Controls"]) continue;
+        for (id menu in accessibilityValue(menuItem, kAXChildrenAttribute)) {
+            return accessibilityValue((__bridge AXUIElementRef)menu, kAXChildrenAttribute);
+        }
+        break;
+    }
+    return nil;
+}
+
+static NSDictionary<NSString *, NSString *> *playerMenuKeys(NSBundle *bundle) {
+    static NSBundle *cachedBundle;
+    static NSDictionary *cachedKeys;
+    NSArray<NSString *> *keys = @[@"Previous", @"Next", @"Play", @"Pause", @"Play/Pause", @"Like", @"Dislike",
+                                 @"Repeat", @"Off", @"One", @"All", @"Shuffle"];
+    if (cachedKeys && [cachedBundle.bundleURL isEqual:bundle.bundleURL]) return cachedKeys;
+    NSMutableDictionary *titles = [NSMutableDictionary dictionary];
+    for (NSString *language in bundle.localizations) {
+        NSString *path = [bundle pathForResource:language ofType:@"lproj"];
+        NSBundle *localized = path ? [NSBundle bundleWithPath:path] : nil;
+        for (NSString *key in keys) {
+            titles[key] = key;
+            NSString *title = [localized localizedStringForKey:key value:key table:nil];
+            if (title) titles[title] = key;
+        }
+    }
+    cachedBundle = bundle;
+    cachedKeys = [titles copy];
+    return cachedKeys;
+}
+
+static NSString *playerMenuKey(id entry, NSDictionary *keys) {
+    NSString *title = accessibilityValue((__bridge AXUIElementRef)entry, kAXTitleAttribute);
+    return title ? keys[title] : nil;
+}
+
+BOOL LyricsSendPlayerCommand(LyricsPlayerCommand command) {
+    NSBundle *bundle = nil;
+    NSArray *items = playerControlItems(&bundle);
+    if (!items.count) return NO;
+    NSArray<NSString *> *keys;
+    NSString *submenu = nil;
+    switch (command) {
+        case LyricsPlayerCommandPrevious: keys = @[@"Previous"]; break;
+        case LyricsPlayerCommandTogglePlayback: keys = @[@"Play", @"Pause", @"Play/Pause"]; break;
+        case LyricsPlayerCommandNext: keys = @[@"Next"]; break;
+        case LyricsPlayerCommandLike: keys = @[@"Like", @"Dislike"]; break;
+        case LyricsPlayerCommandOrder: keys = @[@"Off"]; submenu = @"Repeat"; break;
+        case LyricsPlayerCommandRepeatAll: keys = @[@"All"]; submenu = @"Repeat"; break;
+        case LyricsPlayerCommandRepeatOne: keys = @[@"One"]; submenu = @"Repeat"; break;
+        case LyricsPlayerCommandShuffle: keys = @[@"Shuffle"]; break;
+        default: return NO;
+    }
+    NSDictionary *menuKeys = playerMenuKeys(bundle);
+    if (submenu) {
+        for (id entry in items) {
+            if (![playerMenuKey(entry, menuKeys) isEqualToString:submenu]) continue;
+            id menu = [accessibilityValue((__bridge AXUIElementRef)entry, kAXChildrenAttribute) firstObject];
+            items = menu ? accessibilityValue((__bridge AXUIElementRef)menu, kAXChildrenAttribute) : nil;
+            break;
+        }
+    }
+    for (id entry in items) {
+        AXUIElementRef button = (__bridge AXUIElementRef)entry;
+        NSString *key = playerMenuKey(entry, menuKeys);
+        if (key && [keys containsObject:key] && [accessibilityValue(button, kAXEnabledAttribute) boolValue]) {
+            return AXUIElementPerformAction(button, kAXPressAction) == kAXErrorSuccess;
+        }
+    }
+    return NO;
+}
+
+LyricsPlayerMenuState LyricsReadPlayerMenuState(void) {
+    LyricsPlayerMenuState state = {LyricsPlayerMenuValueUnknown, LyricsPlayerMenuValueUnknown};
+    NSBundle *bundle = nil;
+    NSArray *items = playerControlItems(&bundle);
+    if (!items.count) return state;
+    NSDictionary *keys = playerMenuKeys(bundle);
+    for (id entry in items) {
+        NSString *key = playerMenuKey(entry, keys);
+        if ([key isEqualToString:@"Play"]) state.playing = LyricsPlayerMenuValueOff;
+        if ([key isEqualToString:@"Pause"]) state.playing = LyricsPlayerMenuValueOn;
+        if ([key isEqualToString:@"Like"]) state.liked = LyricsPlayerMenuValueOff;
+        if ([key isEqualToString:@"Dislike"]) state.liked = LyricsPlayerMenuValueOn;
+        if (state.playing != LyricsPlayerMenuValueUnknown && state.liked != LyricsPlayerMenuValueUnknown) break;
+    }
+    return state;
+}
+
+static CGDirectDisplayID builtInDisplay(void) {
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, displays, &count) != kCGErrorSuccess) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (CGDisplayIsBuiltin(displays[i])) return displays[i];
+    }
+    return 0;
+}
+
+static void *displayServices(void) {
+    static void *library;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        library = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+    });
+    return library;
+}
+
+float LyricsReadBrightness(void) {
+    void *library = displayServices();
+    CGDirectDisplayID display = builtInDisplay();
+    if (!library || !display) return -1;
+    int (*get)(CGDirectDisplayID, float *) = dlsym(library, "DisplayServicesGetBrightness");
+    float level = -1;
+    return get && get(display, &level) == 0 ? level : -1;
+}
+
+BOOL LyricsSetBrightness(float value) {
+    void *library = displayServices();
+    CGDirectDisplayID display = builtInDisplay();
+    if (!library || !display) return NO;
+    int (*set)(CGDirectDisplayID, float) = dlsym(library, "DisplayServicesSetBrightness");
+    return set && set(display, value) == 0;
+}
+
+static AudioDeviceID outputDevice(void) {
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioDeviceID device = kAudioObjectUnknown;
+    UInt32 size = sizeof(device);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, &device))
+        return kAudioObjectUnknown;
+    return device;
+}
+
+static AudioObjectPropertyAddress volumeAddress(AudioDeviceID device) {
+    AudioObjectPropertyAddress address = {kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+        kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+    if (!AudioObjectHasProperty(device, &address)) address.mSelector = kAudioDevicePropertyVolumeScalar;
+    return address;
+}
+
+float LyricsReadVolume(void) {
+    AudioDeviceID device = outputDevice();
+    if (device == kAudioObjectUnknown) return -1;
+    AudioObjectPropertyAddress address = volumeAddress(device);
+    Float32 volume = -1;
+    UInt32 size = sizeof(volume);
+    return AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &volume) == 0 ? volume : -1;
+}
+
+BOOL LyricsSetVolume(float value) {
+    AudioDeviceID device = outputDevice();
+    if (device == kAudioObjectUnknown) return NO;
+    AudioObjectPropertyAddress address = volumeAddress(device);
+    return AudioObjectSetPropertyData(device, &address, 0, NULL, sizeof(value), &value) == 0;
+}
+
+BOOL LyricsReadMute(BOOL *muted) {
+    AudioDeviceID device = outputDevice();
+    if (device == kAudioObjectUnknown) return NO;
+    AudioObjectPropertyAddress address = {kAudioDevicePropertyMute,
+        kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+    UInt32 value = 0, size = sizeof(value);
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &value)) return NO;
+    *muted = value != 0;
+    return YES;
+}
+
+BOOL LyricsSetMute(BOOL muted) {
+    AudioDeviceID device = outputDevice();
+    if (device == kAudioObjectUnknown) return NO;
+    AudioObjectPropertyAddress address = {kAudioDevicePropertyMute,
+        kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+    UInt32 value = muted ? 1 : 0;
+    return AudioObjectSetPropertyData(device, &address, 0, NULL, sizeof(value), &value) == 0;
+}
+
+NSData *LyricsDecodeState(NSData *encrypted) {
+#if defined(VERSE_NETEASE_STATE_KEY)
+    _Static_assert(sizeof(VERSE_NETEASE_STATE_KEY) == kCCKeySizeAES128 + 1, "NetEase key must be 16 bytes");
+    if (!encrypted.length || encrypted.length % kCCBlockSizeAES128 || encrypted.length > 65536) return nil;
+    const char key[] = VERSE_NETEASE_STATE_KEY;
+    NSMutableData *output = [NSMutableData dataWithLength:encrypted.length + kCCBlockSizeAES128];
+    size_t length = 0;
+    CCCryptorStatus status = CCCrypt(kCCDecrypt, kCCAlgorithmAES,
+        kCCOptionPKCS7Padding | kCCOptionECBMode, key, kCCKeySizeAES128, NULL,
+        encrypted.bytes, encrypted.length, output.mutableBytes, output.length, &length);
+    if (status != kCCSuccess) return nil;
+    output.length = length;
+    return output;
+#else
+    (void)encrypted;
+    return nil;
+#endif
+}
+
+BOOL LyricsAudioIsPlaying(void) {
+    AudioObjectPropertyAddress property = {kAudioHardwarePropertyProcessObjectList,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 length = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &property, 0, NULL, &length) ||
+        !length || length > 65536) return NO;
+    AudioObjectID *objects = malloc(length);
+    if (!objects) return NO;
+    BOOL playing = NO;
+    if (!AudioObjectGetPropertyData(kAudioObjectSystemObject, &property, 0, NULL, &length, objects)) {
+        for (UInt32 i = 0; i < length / sizeof(AudioObjectID); i++) {
+            AudioObjectPropertyAddress runningProperty = {kAudioProcessPropertyIsRunningOutput,
+                kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            UInt32 running = 0, size = sizeof(running);
+            if (AudioObjectGetPropertyData(objects[i], &runningProperty, 0, NULL, &size, &running) ||
+                !running) continue;
+            AudioObjectPropertyAddress bundleProperty = {kAudioProcessPropertyBundleID,
+                kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            CFStringRef bundle = NULL;
+            size = sizeof(bundle);
+            if (!AudioObjectGetPropertyData(objects[i], &bundleProperty, 0, NULL, &size, &bundle) && bundle) {
+                NSString *name = CFBridgingRelease(bundle);
+                if ([name isEqualToString:@"com.netease.163music"] ||
+                    [name hasPrefix:@"com.netease.163music."]) { playing = YES; break; }
+            }
+        }
+    }
+    free(objects);
+    return playing;
+}
