@@ -327,7 +327,7 @@ private final class PlaybackButton: NSButton {
     }
 }
 
-private final class LyricLine: NSView {
+private final class LyricLine: NSButton {
     private var bright = NSAttributedString()
     private var dim = NSAttributedString()
     private var layout = CTLineCreateWithAttributedString(NSAttributedString())
@@ -340,20 +340,13 @@ private final class LyricLine: NSView {
     private var animation: Timer?
     private var drawingMoves = false
     private var dots: Int?
-    var openTimeline: (() -> Void)?
-
-    override func mouseDown(with event: NSEvent) {}
-
-    override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { openTimeline?() }
-    }
-
     override var intrinsicContentSize: NSSize { NSSize(width: 464, height: 30) }
 
     func update(_ text: String, lyric: Lyric? = nil, nextLine: Double? = nil, karaoke: Bool = false,
                 position: Double = 0, moving: Bool, dots: Int? = nil) {
         self.dots = dots
-        setAccessibilityLabel(dots.map { "距下一句约 \(6 - $0) 秒" } ?? text)
+        let spoken = dots.map { "距下一句约 \(6 - $0) 秒" } ?? text
+        setAccessibilityLabel(spoken.isEmpty ? "显示播放进度" : "\(spoken)，显示播放进度")
         if bright.string != text {
             bright = NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: 17, weight: .medium),
@@ -386,13 +379,19 @@ private final class LyricLine: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         if let dots {
+            let diameter: CGFloat = 8
             for index in 0..<5 {
-                let color = index < dots ? NSColor(srgbRed: 0.78, green: 0.70, blue: 0.82, alpha: 0.88)
-                    : NSColor(white: 0.78, alpha: 0.22)
-                color.setFill()
-                let dot = NSRect(x: bounds.midX + CGFloat(index - 2) * 9 - 1.75, y: bounds.midY - 1.75,
-                                 width: 3.5, height: 3.5)
-                NSBezierPath(ovalIn: dot).fill()
+                let dot = NSRect(x: bounds.midX + CGFloat(index - 2) * 15 - diameter / 2,
+                                 y: bounds.midY - diameter / 2, width: diameter, height: diameter)
+                let path = NSBezierPath(ovalIn: dot)
+                if index < dots {
+                    NSColor(srgbRed: 0.46, green: 0.91, blue: 1, alpha: 1).setFill()
+                    path.fill()
+                } else {
+                    NSColor(white: 0.61, alpha: 1).setStroke()
+                    path.lineWidth = 1.25
+                    path.stroke()
+                }
             }
             return
         }
@@ -488,7 +487,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastNetEaseTrackCommand = -Double.infinity
     private var previewApp: LyricsApp?
     private var previewWindow: NSWindow?
-    private var previewHeart: VerseHeartPreview?
+    private var timelineMessage: (text: String, expires: Double)?
     private var panel: NSTouchBar?
     private var touchBarAvailable = true
     private var timer: Timer?
@@ -916,11 +915,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let row = NSView(frame: CGRect(x: 4, y: 9, width: rowWidth, height: 30))
         shell.addSubview(row)
         model.controls = row
-        let heart = VerseHeartPreview(frame: shell.bounds)
-        heart.isHidden = true
-        shell.addSubview(heart)
-        previewHeart = heart
-
         let caption = NSTextField(labelWithString: "1004 × 30 点实机比例 · 使用当前歌词中轴 · 点击歌词试用进度条")
         caption.frame = CGRect(x: 15, y: 131, width: rowWidth, height: 17)
         caption.textColor = .secondaryLabelColor
@@ -932,9 +926,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let restart = NSButton(title: "重播示范", target: self, action: #selector(restartPreview))
         restart.frame = CGRect(x: 122, y: 27, width: 100, height: 26)
         content.addSubview(restart)
-        let ripple = NSButton(title: "预览粉色爱心波纹", target: self, action: #selector(playPreviewHeart))
-        ripple.frame = CGRect(x: width - 183, y: 27, width: 168, height: 26)
-        content.addSubview(ripple)
         restartPreview()
         model.timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak window, weak model] _ in
             if window?.isVisible == true { model?.tick() }
@@ -968,8 +959,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.updateControls()
         model.tick()
     }
-
-    @objc private func playPreviewHeart() { previewHeart?.play() }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
@@ -1275,7 +1264,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         likeButton = like
         modeButton = mode
         updatePlayerGlyphs()
-        display.openTimeline = { [weak self] in self?.openTimeline() }
+        display.target = self
+        display.action = #selector(openTimeline)
+        display.isBordered = false
         row.addSubview(display)
         updateMusicOptions()
 
@@ -1302,11 +1293,17 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         strip.addSubview(right)
     }
 
-    private func openTimeline() {
+    @objc private func openTimeline() {
         guard timeline == nil else { return }
-        guard preview || (player == .music && currentID != nil) else { return }
         let duration = preview ? 30 : music?.duration ?? 0
-        guard duration > 0, duration <= 86_400 else { return }
+        if !preview && (player != .music || currentID == nil) || !(0 < duration && duration <= 86_400) {
+            let isNetEase = player == .netEase && currentID != nil
+            let now = ProcessInfo.processInfo.systemUptime
+            timelineMessage = (isNetEase ? "网易云暂不支持拖动进度" : "暂无可拖动进度的 Apple Music 曲目", now + 2.2)
+            renderLyrics(at: now)
+            return
+        }
+        timelineMessage = nil
         timeline = VerseTimeline(frame: CGRect(x: 0, y: 0, width: rowWidth - 43, height: 30),
                                  duration: duration, position: playbackPosition(at: ProcessInfo.processInfo.systemUptime),
                                  preview: { [weak self] position in
@@ -1818,6 +1815,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         request = nil
         lyricsRequestRevision += 1
         currentID = id
+        timelineMessage = nil
         songLyrics = SongLyrics()
         lyricsFailure = nil
         offsetTenths = id.flatMap { UserDefaults.standard.dictionary(forKey: preferenceKey)?[$0] as? Int } ?? 0
@@ -1992,6 +1990,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             openPanel()
         }
         if controlStripState == nil && (preview || panel != nil) && adjustment == nil && calibrationOffset == nil {
+            if let message = timelineMessage, message.expires > now {
+                display.update(message.text, moving: false)
+                return
+            }
             let visibleLine = line.flatMap { $0.text.isEmpty ? nil : $0 }
             display.update(text, lyric: visibleLine, nextLine: nextTime, karaoke: usesKaraoke,
                            position: position, moving: playing && visibleLine != nil && dots == nil, dots: dots)

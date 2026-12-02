@@ -6,6 +6,7 @@ final class VerseTimeline: NSView {
     var commit: (Double) -> Void
     private var dragging = false
     private var committed = false
+    private var activeTouch: NSTouch?
     private var position: Double
     private let inset: CGFloat = 10
 
@@ -16,6 +17,7 @@ final class VerseTimeline: NSView {
         self.preview = preview
         self.commit = commit
         super.init(frame: frame)
+        allowedTouchTypes = .direct
         setAccessibilityLabel("播放进度")
     }
 
@@ -27,26 +29,59 @@ final class VerseTimeline: NSView {
         needsDisplay = true
     }
 
-    private func scrub(_ event: NSEvent) {
-        let location = convert(event.locationInWindow, from: nil)
-        let fraction = (location.x - inset) / max(1, bounds.width - inset * 2)
+    private func scrub(at x: CGFloat) {
+        let fraction = (x - inset) / max(1, bounds.width - inset * 2)
         position = duration * min(1, max(0, fraction))
         needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !committed else { return }
+        guard !committed, activeTouch == nil else { return }
         dragging = true
-        scrub(event)
+        scrub(at: convert(event.locationInWindow, from: nil).x)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if dragging { scrub(event) }
+        if dragging, activeTouch == nil { scrub(at: convert(event.locationInWindow, from: nil).x) }
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard dragging else { return }
-        scrub(event)
+        guard dragging, activeTouch == nil else { return }
+        finish(at: convert(event.locationInWindow, from: nil).x)
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        guard !committed, !dragging,
+              let touch = event.touches(matching: .began, in: self).first(where: { $0.type == .direct }),
+              bounds.contains(touch.location(in: self)) else { return }
+        activeTouch = touch
+        dragging = true
+        scrub(at: touch.location(in: self).x)
+    }
+
+    private func trackedTouch(_ phase: NSTouch.Phase, in event: NSEvent) -> NSTouch? {
+        guard let activeTouch else { return nil }
+        return event.touches(matching: phase, in: self).first { $0.identity.isEqual(activeTouch.identity) }
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        if let touch = trackedTouch(.moved, in: event) { scrub(at: touch.location(in: self).x) }
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        guard let touch = trackedTouch(.ended, in: event) else { return }
+        activeTouch = nil
+        finish(at: touch.location(in: self).x)
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        guard activeTouch != nil else { return }
+        activeTouch = nil
+        dragging = false
+    }
+
+    private func finish(at x: CGFloat) {
+        scrub(at: x)
         dragging = false
         committed = true
         commit(position)
@@ -78,62 +113,5 @@ final class VerseTimeline: NSView {
     private static func timeLabel(_ time: Double) -> String {
         let seconds = Int(max(0, time))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-final class VerseHeartPreview: NSView {
-    private let pink = NSColor(srgbRed: 1, green: 0.37, blue: 0.66, alpha: 1)
-    private var startedAt = 0.0
-    private var timer: Timer?
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func play() {
-        timer?.invalidate()
-        startedAt = ProcessInfo.processInfo.systemUptime
-        isHidden = false
-        let animation = Timer(timeInterval: 1 / 45, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            if ProcessInfo.processInfo.systemUptime - self.startedAt >= 1.45 {
-                self.isHidden = true
-                timer.invalidate()
-            }
-            self.needsDisplay = true
-        }
-        timer = animation
-        RunLoop.main.add(animation, forMode: .common)
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.withAlphaComponent(0.94).setFill()
-        bounds.fill()
-        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
-        for index in 0..<3 {
-            let wave = (elapsed - Double(index) * 0.15) / 1.1
-            guard (0..<1).contains(wave) else { continue }
-            let expansion = 1 - pow(1 - wave, 2)
-            let path = heart(width: 18 + 36 * expansion)
-            pink.withAlphaComponent(0.72 * pow(1 - wave, 1.5)).setStroke()
-            path.lineWidth = 1.35
-            path.stroke()
-        }
-        pink.withAlphaComponent(min(1, max(0, (1.45 - elapsed) * 5))).setFill()
-        heart(width: 16 + 2 * sin(min(1, elapsed / 0.3) * .pi)).fill()
-    }
-
-    private func heart(width: CGFloat) -> NSBezierPath {
-        let height = width * 0.84
-        func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-            NSPoint(x: bounds.midX + x * width, y: bounds.midY + y * height)
-        }
-        let path = NSBezierPath()
-        path.move(to: point(0, -0.46))
-        path.curve(to: point(-0.46, 0.14), controlPoint1: point(-0.18, -0.28), controlPoint2: point(-0.49, -0.08))
-        path.curve(to: point(0, 0.29), controlPoint1: point(-0.46, 0.48), controlPoint2: point(-0.17, 0.62))
-        path.curve(to: point(0.46, 0.14), controlPoint1: point(0.17, 0.62), controlPoint2: point(0.46, 0.48))
-        path.curve(to: point(0, -0.46), controlPoint1: point(0.49, -0.08), controlPoint2: point(0.18, -0.28))
-        path.close()
-        return path
     }
 }
