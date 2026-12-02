@@ -458,6 +458,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private var music: MusicSnapshot?
     private var musicEmbeddedLyrics = ""
     private var readingMusic = false
+    private var lastMusicRead = -Double.infinity
+    private var lastPlaybackUpdate = -Double.infinity
     private var musicPermissionRequest = false
     private let musicKey = "AppleMusicEnabled"
     private let onlineLyricsKey = "AppleMusicOnlineLyrics"
@@ -619,7 +621,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
         if !demo {
-            let controlsTimer = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in self?.syncNetEaseControls() }
+            let controlsTimer = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in self?.syncPlayerControls() }
             controlsTimer.tolerance = 0.02
             netEaseTimer = controlsTimer
             RunLoop.main.add(controlsTimer, forMode: .common)
@@ -690,6 +692,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                     self.updateMusicMenu()
                     self.refreshMusic()
                 } else {
+                    NSLog("Music automation request failed (%d)", result)
                     self.showMessage("Apple Music 尚未接入", "请在「系统设置 → 隐私与安全性 → 自动化」允许 FreeKey Verse 控制「音乐」，然后重试。")
                 }
             }
@@ -703,6 +706,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             request?.cancel()
             songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics))
             if songLyrics.ordinary.isEmpty && usesOnlineLyrics { loadMusicLyrics(music) }
+            renderLyrics(at: ProcessInfo.processInfo.systemUptime)
         }
     }
 
@@ -787,6 +791,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     @objc private func activeAppChanged() {
         updateLoginMenu()
         refreshPlayerMenu()
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Music" {
+            refreshMusic()
+        }
         if netEaseIsFrontmost && calibrationOffset == nil {
             controlStripState = nil
             if panel != nil { dismiss() }
@@ -1285,6 +1292,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         }
         let priorID = music?.id
         let request = playModeRequest
+        lastMusicRead = ProcessInfo.processInfo.systemUptime
         if !force { readingMusic = true }
         playerCommands.async { [weak self] in
             let snapshot = LyricsMusicPermission(false) == noErr
@@ -1305,11 +1313,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                     self.playModeConfirmationDeadline = nil
                 }
                 let now = ProcessInfo.processInfo.systemUptime
-                self.updatePlayback(at: now, pollMusic: false)
-                if force {
-                    if previous != self.visiblePlayMode { self.updatePlayerGlyphs() }
-                    self.renderLyrics(at: now)
-                }
+                self.updatePlayback(at: now)
+                if force && previous != self.visiblePlayMode { self.updatePlayerGlyphs() }
+                self.renderLyrics(at: now)
             }
         }
     }
@@ -1334,22 +1340,15 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         updatePlayerGlyphs()
     }
 
-    private func updatePlayback(at now: Double, pollMusic: Bool = true) {
-        lastStateRead = now
-        if pollMusic { refreshMusic() }
+    private func updatePlayback(at now: Double) {
+        lastPlaybackUpdate = now
         let netEaseRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.163music").isEmpty
         if !netEaseRunning { netEaseMenuPlaying = nil }
         let active = netEaseRunning && (netEaseMenuPlaying ?? LyricsAudioIsPlaying())
-        var newNetEasePosition = false
-        if let (state, record) = reader.read(), record != encryptedState {
-            encryptedState = record
-            netEaseTrack = state
-            newNetEasePosition = true
-        }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if let music,
            (music.playing && (!active || front == "com.apple.Music" || (player == .music && front != "com.netease.163music"))) ||
-            (!active && (player == .music || !netEaseRunning)) {
+            (!active && (front == "com.apple.Music" || player == .music || !netEaseRunning)) {
             let previousMode = visiblePlayMode
             let changed = player != .music || playing != music.playing || liked != music.liked || selectedPlayMode != music.mode
             if player != .music {
@@ -1377,6 +1376,15 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             if changed || previousMode != visiblePlayMode { updatePlayerGlyphs() }
             return
         }
+        var newNetEasePosition = false
+        if netEaseRunning && now - lastStateRead >= 0.8 {
+            lastStateRead = now
+            if let (state, record) = reader.read(), record != encryptedState {
+                encryptedState = record
+                netEaseTrack = state
+                newNetEasePosition = true
+            }
+        }
         let playerChanged = player != .netEase
         if playerChanged {
             player = .netEase
@@ -1403,9 +1411,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         if !lyricsAttempted, let id = currentID { loadLyrics(id) }
     }
 
-    private func syncNetEaseControls() {
-        guard player == .netEase else { return }
+    private func syncPlayerControls() {
         let now = ProcessInfo.processInfo.systemUptime
+        if usesMusic && now - lastMusicRead >= (player == .music ? 0.17 : 0.65) { refreshMusic() }
+        guard player == .netEase else { return }
         let menuInterval = panel == nil ? 0.55 : 0.09
         if now - lastMenuRead >= menuInterval {
             refreshPlayerMenu()
@@ -1417,7 +1426,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if !demo && now - lastStateRead >= 0.8 {
+        if !demo && now - lastPlaybackUpdate >= 0.8 {
             updatePlayback(at: now)
         }
         renderLyrics(at: now)
@@ -1480,7 +1489,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         ]
         guard let url = components.url else { return }
         var query = URLRequest(url: url, timeoutInterval: 8)
-        query.setValue("FreeKey Verse/0.2 (local macOS lyrics utility)", forHTTPHeaderField: "User-Agent")
+        query.setValue("FreeKey Verse/0.3.3 (macOS lyrics utility)", forHTTPHeaderField: "User-Agent")
         fetchLyrics(query, id: id) { json in
             SongLyrics(ordinary: (json["syncedLyrics"] as? String).map(parseLRC) ?? [])
         }

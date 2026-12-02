@@ -55,11 +55,21 @@ static NSNumber *musicTrackNumber(SBObject *track, AEKeyword property) {
 }
 
 static SBApplication *runningMusic(void) {
+    // Music calls are serialized on the player's command queue.
+    static SBApplication *bridge;
+    static pid_t connectedPID;
     NSRunningApplication *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:musicID].firstObject;
-    if (!running || running.isTerminated) return nil;
-    SBApplication *music = [SBApplication applicationWithProcessIdentifier:running.processIdentifier];
-    music.timeout = 60; // Apple event timeout in ticks.
-    return music;
+    if (!running || running.isTerminated) {
+        bridge = nil;
+        connectedPID = 0;
+        return nil;
+    }
+    if (!bridge || connectedPID != running.processIdentifier) {
+        connectedPID = running.processIdentifier;
+        bridge = [SBApplication applicationWithProcessIdentifier:connectedPID];
+        bridge.timeout = 60; // Apple event timeout in ticks.
+    }
+    return bridge;
 }
 
 OSStatus LyricsMusicPermission(BOOL prompt) {
@@ -73,27 +83,34 @@ OSStatus LyricsMusicPermission(BOOL prompt) {
 }
 
 NSDictionary<NSString *, id> *LyricsReadMusicState(NSString *knownTrack) {
+    static NSDictionary<NSString *, id> *metadata;
     SBApplication *music = runningMusic();
     if (!music) return nil;
     OSType state = music.playerState;
     if (state != 'kPSP' && state != 'kPSp') return nil;
     SBObject *track = music.currentTrack;
-    NSString *title = musicTrackText(track, 'pnam');
-    if (!title.length) return nil;
-    NSString *artist = musicTrackText(track, 'pArt');
-    NSString *album = musicTrackText(track, 'pAlb');
-    double duration = musicTrackNumber(track, 'pDur').doubleValue;
-    NSString *identifier = [NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%.1f",
-                            musicTrackText(track, 'pPIS'), title, artist, album, duration];
+    NSString *persistentID = musicTrackText(track, 'pPIS');
+    BOOL hasID = [persistentID stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"0"]].length > 0;
+    if (!hasID || ![persistentID isEqualToString:metadata[@"persistentID"]] || !knownTrack) {
+        NSString *title = musicTrackText(track, 'pnam');
+        if (!title.length) return nil;
+        NSString *artist = musicTrackText(track, 'pArt');
+        NSString *album = musicTrackText(track, 'pAlb');
+        NSNumber *duration = musicTrackNumber(track, 'pDur');
+        NSString *identifier = [NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%.1f",
+                                persistentID, title, artist, album, duration.doubleValue];
+        metadata = @{@"id": identifier, @"title": title, @"artist": artist, @"album": album,
+                     @"persistentID": persistentID, @"duration": duration};
+    }
     OSType repeatMode = music.songRepeat;
-    NSMutableDictionary *data = [@{
-        @"id": identifier, @"title": title, @"artist": artist, @"album": album,
-        @"duration": @(duration), @"position": @(music.playerPosition),
-        @"playing": @(state == 'kPSP'), @"liked": musicTrackNumber(track, 'pLov'),
-        @"mode": music.shuffleEnabled ? @"playRandom" :
-            repeatMode == 'kAll' ? @"playCycle" : repeatMode == 'kRp1' ? @"playOneCycle" : @"playOrder",
-    } mutableCopy];
-    if (![identifier isEqualToString:knownTrack]) data[@"lyrics"] = musicTrackText(track, 'pLyr');
+    NSMutableDictionary *data = [metadata mutableCopy];
+    data[@"playing"] = @(state == 'kPSP');
+    data[@"liked"] = musicTrackNumber(track, 'pLov');
+    data[@"mode"] = music.shuffleEnabled ? @"playRandom" :
+        repeatMode == 'kAll' ? @"playCycle" : repeatMode == 'kRp1' ? @"playOneCycle" : @"playOrder";
+    if (![metadata[@"id"] isEqualToString:knownTrack]) data[@"lyrics"] = musicTrackText(track, 'pLyr');
+    data[@"position"] = @(music.playerPosition);
     return data;
 }
 
