@@ -233,6 +233,72 @@ private func lyricPosition(_ position: Double, offsetTenths: Int) -> Double {
     position + Double(offsetTenths) / 10
 }
 
+private struct PlaybackClock {
+    private let correctionWindow = 4.0
+    private let maximumRateCorrection = 0.10
+    private let seekThreshold = 1.5
+    private var anchor = 0.0
+    private var anchorTime = 0.0
+    private var rateCorrection = 0.0
+    private var latestSampleTime = -Double.infinity
+    private var possibleSeek: (position: Double, time: Double, running: Bool)?
+    private(set) var isRunning = false
+
+    func position(at now: Double) -> Double {
+        guard isRunning else { return anchor }
+        let elapsed = max(0, now - anchorTime)
+        return anchor + elapsed + min(elapsed, correctionWindow) * rateCorrection
+    }
+
+    mutating func reset(to position: Double, at now: Double, running: Bool) {
+        anchor = position
+        anchorTime = now
+        isRunning = running
+        rateCorrection = 0
+        latestSampleTime = -.infinity
+        possibleSeek = nil
+    }
+
+    mutating func setRunning(_ running: Bool, at now: Double) {
+        guard isRunning != running else { return }
+        anchor = position(at: now)
+        anchorTime = now
+        isRunning = running
+        rateCorrection = 0
+        possibleSeek = nil
+    }
+
+    mutating func synchronize(_ position: Double, sampledAt: Double, running: Bool, at now: Double,
+                             immediately: Bool = false) {
+        guard immediately || sampledAt > latestSampleTime else { return }
+        let reported = position + (running ? max(0, now - sampledAt) : 0)
+        let current = self.position(at: now)
+        let error = reported - current
+        if immediately {
+            reset(to: reported, at: now, running: running)
+        } else if abs(error) >= seekThreshold {
+            // Confirm a large jump using another independent read. A lone cache write can be stale.
+            setRunning(running, at: now)
+            if let seek = possibleSeek, seek.running == running,
+               abs(reported - (seek.position + (running ? now - seek.time : 0))) < 0.4 {
+                reset(to: reported, at: now, running: running)
+            } else {
+                possibleSeek = (reported, now, running)
+            }
+        } else {
+            setRunning(running, at: now)
+            possibleSeek = nil
+            if running {
+                anchor = current
+                anchorTime = now
+                rateCorrection = abs(error) < 0.06 ? 0
+                    : min(maximumRateCorrection, max(-maximumRateCorrection, error / correctionWindow))
+            }
+        }
+        latestSampleTime = sampledAt
+    }
+}
+
 private struct EntryCue {
     let lineTime: Double
     private static let length = 5.0
@@ -338,8 +404,8 @@ private final class LyricLine: NSButton {
     private var lyric: Lyric?
     private var nextLine: Double?
     private var karaoke = false
-    private var position = 0.0
-    private var sampledAt = 0.0
+    private var clock = PlaybackClock()
+    private var offsetTenths = 0
     private var changedAt = ProcessInfo.processInfo.systemUptime
     private var animation: Timer?
     private var drawingMoves = false
@@ -347,8 +413,9 @@ private final class LyricLine: NSButton {
     override var intrinsicContentSize: NSSize { NSSize(width: 464, height: 30) }
 
     func update(_ text: String, lyric: Lyric? = nil, nextLine: Double? = nil, karaoke: Bool = false,
-                position: Double = 0, moving: Bool, cue: EntryCue? = nil) {
+                clock: PlaybackClock = PlaybackClock(), offsetTenths: Int = 0, moving: Bool, cue: EntryCue? = nil) {
         self.cue = cue
+        let position = lyricPosition(clock.position(at: ProcessInfo.processInfo.systemUptime), offsetTenths: offsetTenths)
         let spoken = cue.map { "距下一句约 \(6 - $0.dots(at: position)) 秒" } ?? text
         setAccessibilityLabel(spoken.isEmpty ? "显示播放进度" : "\(spoken)，显示播放进度")
         if bright.string != text {
@@ -365,8 +432,8 @@ private final class LyricLine: NSButton {
         self.lyric = lyric
         self.nextLine = nextLine
         self.karaoke = karaoke
-        self.position = position
-        sampledAt = ProcessInfo.processInfo.systemUptime
+        self.clock = clock
+        self.offsetTenths = offsetTenths
         drawingMoves = moving
         let animate = moving && (cue != nil || (karaoke && lyric != nil) || bright.size().width > bounds.width - 16)
         if animate && animation == nil {
@@ -382,8 +449,7 @@ private final class LyricLine: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = drawingMoves ? max(0, now - sampledAt) : 0
-        let playhead = position + elapsed
+        let playhead = lyricPosition(clock.position(at: now), offsetTenths: offsetTenths)
         if let cue {
             let opacity = cue.opacity(at: playhead)
             guard opacity > 0 else { return }
@@ -488,7 +554,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastNetEaseTrackCommand = -Double.infinity
     private var previewApp: LyricsApp?
     private var previewWindow: NSWindow?
-    private var timelineMessage: (text: String, expires: Double)?
     private var panel: NSTouchBar?
     private var touchBarAvailable = true
     private var timer: Timer?
@@ -553,9 +618,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var musicToggle: NSMenuItem?
     private var onlineLyricsToggle: NSMenuItem?
     private var loginToggle: NSMenuItem?
-    private var anchor = 0.0
-    private var anchorTime = ProcessInfo.processInfo.systemUptime
-    private var playing = false
+    private var playbackClock = PlaybackClock()
+    private var playing: Bool { playbackClock.isRunning }
     private var menuPlaying: Bool?
     private var liked = false
     private var requestedFavorite: Bool?
@@ -738,8 +802,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let ordinary = parseLRC("[00:00.00]晚风轻轻掠过窗边\n[00:06.00]一张旧车票藏在书里，晚风把路灯和远去的列车轻轻吹到了窗边\n[00:16.00]慢慢等它走远")
             let precise = parseYRC("[0,6000](0,1000,0)晚风(1000,1200,0)轻轻(2200,1400,0)掠过(3600,2400,0)窗边")
             songLyrics = SongLyrics(ordinary: ordinary, wordTimed: precise + ordinary.dropFirst())
-            anchorTime = ProcessInfo.processInfo.systemUptime
-            playing = true
+            playbackClock.reset(to: 0, at: ProcessInfo.processInfo.systemUptime, running: true)
             selectedPlayMode = .repeatAll
             openPanel()
             if CommandLine.arguments.contains("--calibrate") {
@@ -951,9 +1014,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         """)
         let precise = parseYRC("[5000,4000](5000,900,0)晚风(5900,900,0)轻轻(6800,1100,0)掠过(7900,1100,0)窗边")
         model.songLyrics = SongLyrics(ordinary: ordinary, wordTimed: precise + ordinary.dropFirst())
-        model.anchor = 0
-        model.anchorTime = ProcessInfo.processInfo.systemUptime
-        model.playing = true
+        model.playbackClock.reset(to: 0, at: ProcessInfo.processInfo.systemUptime, running: true)
         model.selectedPlayMode = .repeatAll
         model.timeline = nil
         model.adjustment = nil
@@ -1295,16 +1356,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openTimeline() {
-        guard timeline == nil else { return }
+        guard timeline == nil, preview || (player == .music && currentID != nil) else { return }
         let duration = preview ? 30 : music?.duration ?? 0
-        if !preview && (player != .music || currentID == nil) || !(0 < duration && duration <= 86_400) {
-            let isNetEase = player == .netEase && currentID != nil
-            let now = ProcessInfo.processInfo.systemUptime
-            timelineMessage = (isNetEase ? "网易云暂不支持拖动进度" : "暂无可拖动进度的 Apple Music 曲目", now + 2.2)
-            renderLyrics(at: now)
-            return
-        }
-        timelineMessage = nil
+        guard duration > 0, duration <= 86_400 else { return }
         timeline = VerseTimeline(frame: CGRect(x: 0, y: 0, width: rowWidth - 43, height: 30),
                                  duration: duration, position: playbackPosition(at: ProcessInfo.processInfo.systemUptime),
                                  preview: { [weak self] position in
@@ -1325,8 +1379,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func seek(to position: Double) {
         let session = timeline
         if preview {
-            anchor = position
-            anchorTime = ProcessInfo.processInfo.systemUptime
+            playbackClock.reset(to: position, at: ProcessInfo.processInfo.systemUptime, running: playing)
             finishSeek(session)
             return
         }
@@ -1343,7 +1396,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self, self.currentID == "music:\(music.id)" else { return }
                     if let verified, verified.id == music.id, abs(verified.position - target) <= 2 {
                         self.music = verified
-                        self.updatePlayback(at: ProcessInfo.processInfo.systemUptime)
+                        self.updatePlayback(at: ProcessInfo.processInfo.systemUptime, immediately: true)
                     } else if self.timeline === session {
                         self.showMessage("Apple Music 未确认跳转", "请在「音乐」App 里确认当前播放位置。")
                     }
@@ -1618,7 +1671,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastMenuRead = ProcessInfo.processInfo.systemUptime
         playerCommands.async { [weak self] in
             let state = LyricsReadPlayerMenuState()
-            let sampledAt = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readingPlayerMenu = false
@@ -1630,9 +1682,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if state.liked != .unknown { self.liked = state.liked == .on }
                 let playbackChanged = self.netEaseMenuPlaying.map { $0 != self.playing } ?? false
                 if playbackChanged, let playing = self.netEaseMenuPlaying {
-                    self.setPlaybackRunning(playing, at: sampledAt)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.setPlaybackRunning(playing, at: now)
                     self.playButton?.acknowledgeStateChange()
-                    self.renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+                    self.renderLyrics(at: now)
                 } else if self.menuPlaying != wasPlaying || self.liked != wasLiked {
                     self.updatePlayerGlyphs()
                 }
@@ -1816,7 +1869,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         request = nil
         lyricsRequestRevision += 1
         currentID = id
-        timelineMessage = nil
         songLyrics = SongLyrics()
         lyricsFailure = nil
         offsetTenths = id.flatMap { UserDefaults.standard.dictionary(forKey: preferenceKey)?[$0] as? Int } ?? 0
@@ -1826,18 +1878,16 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func playbackPosition(at now: Double) -> Double {
-        anchor + (playing ? max(0, now - anchorTime) : 0)
+        playbackClock.position(at: now)
     }
 
     private func setPlaybackRunning(_ running: Bool, at now: Double) {
         guard running != playing else { return }
-        anchor = playbackPosition(at: now)
-        anchorTime = now
-        playing = running
+        playbackClock.setRunning(running, at: now)
         updatePlayerGlyphs()
     }
 
-    private func updatePlayback(at now: Double) {
+    private func updatePlayback(at now: Double, immediately: Bool = false) {
         lastPlaybackUpdate = now
         netEaseRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.163music").isEmpty
         musicRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
@@ -1870,9 +1920,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 resetModeForSourceChange()
             }
             player = .music
-            anchor = music.position
-            anchorTime = music.sampledAt
-            playing = music.playing
+            playbackClock.synchronize(music.position, sampledAt: music.sampledAt, running: music.playing,
+                                      at: now, immediately: immediately || !isSameSong)
             menuPlaying = music.playing
             liked = newFavorite
             if music.liked == requestedFavorite || (favoriteConfirmationDeadline ?? .infinity) <= now {
@@ -1901,12 +1950,14 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         var newNetEasePosition = false
+        var netEaseSampleTime = now
         if netEaseRunning && now - lastStateRead >= 0.8 {
             lastStateRead = now
             if let (state, record) = reader.read(), record != encryptedState {
                 encryptedState = record
                 netEaseTrack = state
                 newNetEasePosition = true
+                netEaseSampleTime = ProcessInfo.processInfo.systemUptime
             }
         }
         let playerChanged = player != .netEase
@@ -1921,9 +1972,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setPlaybackRunning(active, at: now)
         if playerChanged { updatePlayerGlyphs() }
         if netEaseRunning, let state = netEaseTrack {
-            if playerChanged || currentID != state.id || (newNetEasePosition && active) {
-                anchor = state.current
-                anchorTime = now
+            let switched = playerChanged || currentID != state.id
+            if switched || (newNetEasePosition && active) {
+                playbackClock.synchronize(state.current, sampledAt: netEaseSampleTime, running: active,
+                                          at: netEaseSampleTime, immediately: switched)
             }
             selectTrack(state.id, flash: !playerChanged)
         } else {
@@ -1964,12 +2016,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func renderLyrics(at now: Double) {
         if netEaseIsFrontmost && calibrationOffset == nil && panel != nil { dismiss() }
-        let playback = playbackPosition(at: now)
+        var playback = playbackPosition(at: now)
         if preview && playback >= 30 {
-            anchor = 30
-            anchorTime = now
-            playing = false
-            updatePlayerGlyphs()
+            playback = 30
+            if playing {
+                playbackClock.reset(to: playback, at: now, running: false)
+                updatePlayerGlyphs()
+            }
         }
         if let timeline { timeline.follow(playback); return }
         let position = lyricPosition(playback, offsetTenths: offsetTenths)
@@ -1992,13 +2045,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             openPanel()
         }
         if controlStripState == nil && (preview || panel != nil) && adjustment == nil && calibrationOffset == nil {
-            if let message = timelineMessage, message.expires > now {
-                display.update(message.text, moving: false)
-                return
-            }
             let visibleLine = line.flatMap { $0.text.isEmpty ? nil : $0 }
             display.update(text, lyric: visibleLine, nextLine: nextTime, karaoke: karaoke,
-                           position: position, moving: playing && (visibleLine != nil || cue != nil), cue: cue)
+                           clock: playbackClock, offsetTenths: offsetTenths,
+                           moving: playing && (visibleLine != nil || cue != nil), cue: cue)
         }
     }
 
@@ -2115,10 +2165,34 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-ico
     precondition(EntryCue(at: 5, after: nil, next: 5) == nil)
     precondition(EntryCue(at: 4, after: fixture[1], next: 5) == nil)
     precondition(EntryCue(at: 7, after: timed[0], next: 12) != nil)
+    var clock = PlaybackClock()
+    clock.reset(to: 10, at: 0, running: true)
+    clock.synchronize(10.8, sampledAt: 1, running: true, at: 1)
+    precondition(clock.position(at: 1) == 11)
+    precondition(abs(clock.position(at: 2) - 11.95) < 0.001)
+    clock.synchronize(12.2, sampledAt: 2, running: true, at: 2)
+    precondition(abs(clock.position(at: 2) - 11.95) < 0.001)
+    precondition(abs(clock.position(at: 3) - 13.0125) < 0.001)
+    clock.synchronize(4, sampledAt: 3, running: true, at: 3)
+    clock.synchronize(4, sampledAt: 3, running: true, at: 3.1)
+    precondition(clock.position(at: 3.1) > 13)
+    clock.synchronize(13.4, sampledAt: 3.4, running: true, at: 3.4)
+    clock.synchronize(25, sampledAt: 4, running: true, at: 4)
+    precondition(clock.position(at: 4) < 15)
+    clock.synchronize(25.2, sampledAt: 4.2, running: true, at: 4.2)
+    precondition(clock.position(at: 4.2) == 25.2)
+    clock.synchronize(25.16, sampledAt: 4.3, running: false, at: 4.3)
+    let paused = clock.position(at: 4.3)
+    clock.synchronize(25.18, sampledAt: 4.4, running: false, at: 4.4)
+    precondition(clock.position(at: 5.3) == paused)
+    clock.synchronize(2, sampledAt: 5, running: false, at: 5, immediately: true)
+    precondition(clock.position(at: 5) == 2)
+    clock.setRunning(true, at: 6)
+    precondition(clock.position(at: 7) == 3)
     precondition(karaokeShift(litWidth: 300, visibleWidth: 400, overflow: 100) == 0)
     precondition(karaokeShift(litWidth: 390, visibleWidth: 400, overflow: 100) == 42)
     let player = NetEaseState<Playback>(marker: "lastPlaying", maxEncodedLength: 1_024) { $0.id != nil }.read()
-    print("LRC, YRC, linear highlighting and entry-cue timing checks passed. NetEase cached state readable: \(player != nil). NetEase audio active: \(LyricsAudioIsPlaying()).")
+    print("Lyrics, entry cue and playback clock checks passed. NetEase cached state readable: \(player != nil). NetEase audio active: \(LyricsAudioIsPlaying()).")
 } else if CommandLine.arguments.contains("--check-controls") {
     let brightness = LyricsReadBrightness()
     let volume = LyricsReadVolume()
