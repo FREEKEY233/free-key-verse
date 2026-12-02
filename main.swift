@@ -2,7 +2,6 @@ import AppKit
 import ApplicationServices
 import Darwin
 import QuartzCore
-import CoreText
 import ServiceManagement
 import CryptoKit
 import UniformTypeIdentifiers
@@ -165,29 +164,22 @@ final class NetEaseState<Value: Decodable> {
     }
 }
 
-struct LyricWord {
-    let time: Double
-    let end: Double
-    let endIndex: Int
-}
-
 struct Lyric {
     let time: Double
     let text: String
-    var words: [LyricWord] = []
+    var sungEnd: Double?
 
-    func highlight(at position: Double, until nextLine: Double?) -> (index: Int, fraction: Double) {
-        var previous = 0
-        for word in words {
-            if position < word.end {
-                let fraction = min(1, max(0, (position - word.time) / (word.end - word.time)))
-                return (previous, Double(word.endIndex - previous) * fraction)
-            }
-            previous = word.endIndex
+    func end(before nextLine: Double?) -> Double {
+        if let sungEnd {
+            return min(sungEnd, nextLine ?? sungEnd)
         }
-        if !words.isEmpty { return (previous, 0) }
-        let end = nextLine ?? time + 4
-        return (0, Double(text.utf16.count) * min(1, max(0, (position - time) / max(0.1, end - time))))
+        if let nextLine, nextLine - time < 9 { return nextLine }
+        return time + 4
+    }
+
+    func highlight(at position: Double, until nextLine: Double?) -> Double {
+        let duration = max(0.001, end(before: nextLine) - time)
+        return min(1, max(0, (position - time) / duration))
     }
 }
 
@@ -202,18 +194,16 @@ func parseYRC(_ source: String) -> [Lyric] {
         let start = NSMaxRange(prefix.range)
         let tags = tag.matches(in: row, range: NSRange(location: start, length: line.length - start))
         var text = ""
-        var length = 0
-        var words: [LyricWord] = []
+        var sungEnd = time
         for (index, field) in tags.enumerated() {
             let start = NSMaxRange(field.range)
             let end = index + 1 < tags.count ? tags[index + 1].range.location : line.length
             guard end > start, let onset = Double(line.substring(with: field.range(at: 1))),
                   let duration = Double(line.substring(with: field.range(at: 2))) else { continue }
             text += line.substring(with: NSRange(location: start, length: end - start))
-            length += end - start
-            words.append(LyricWord(time: onset / 1000, end: (onset + max(1, duration)) / 1000, endIndex: length))
+            sungEnd = max(sungEnd, onset + max(1, duration))
         }
-        return words.isEmpty ? nil : Lyric(time: time / 1000, text: text, words: words)
+        return text.isEmpty ? nil : Lyric(time: time / 1000, text: text, sungEnd: sungEnd / 1000)
     }.sorted { $0.time < $1.time }
 }
 
@@ -243,13 +233,28 @@ private func lyricPosition(_ position: Double, offsetTenths: Int) -> Double {
     position + Double(offsetTenths) / 10
 }
 
-private func cueDots(at position: Double, after line: Lyric?, next: Double?) -> Int? {
-    guard let next, next - position > 0, next - position <= 5 else { return nil }
-    if let line, !line.text.isEmpty {
-        let end = line.words.last?.end ?? line.time + 4
-        guard next - end >= 5, position >= end else { return nil }
+private struct EntryCue {
+    let lineTime: Double
+    private static let length = 5.0
+    private static let fade = 0.24
+    private static let rest = 0.18
+
+    init?(at position: Double, after line: Lyric?, next: Double?) {
+        guard let next, next - position > 0, next - position <= Self.length else { return nil }
+        if let line, !line.text.isEmpty {
+            let end = line.end(before: next)
+            guard next - end >= Self.length else { return nil }
+        }
+        lineTime = next
     }
-    return min(5, max(1, 6 - Int(ceil(next - position))))
+
+    func dots(at position: Double) -> Int {
+        min(5, max(1, 6 - Int(ceil(lineTime - position))))
+    }
+
+    func opacity(at position: Double) -> CGFloat {
+        CGFloat(min(1, max(0, (lineTime - position - Self.rest) / Self.fade)))
+    }
 }
 
 private func karaokeShift(litWidth: CGFloat, visibleWidth: CGFloat, overflow: CGFloat) -> CGFloat {
@@ -330,7 +335,6 @@ private final class PlaybackButton: NSButton {
 private final class LyricLine: NSButton {
     private var bright = NSAttributedString()
     private var dim = NSAttributedString()
-    private var layout = CTLineCreateWithAttributedString(NSAttributedString())
     private var lyric: Lyric?
     private var nextLine: Double?
     private var karaoke = false
@@ -339,13 +343,13 @@ private final class LyricLine: NSButton {
     private var changedAt = ProcessInfo.processInfo.systemUptime
     private var animation: Timer?
     private var drawingMoves = false
-    private var dots: Int?
+    private var cue: EntryCue?
     override var intrinsicContentSize: NSSize { NSSize(width: 464, height: 30) }
 
     func update(_ text: String, lyric: Lyric? = nil, nextLine: Double? = nil, karaoke: Bool = false,
-                position: Double = 0, moving: Bool, dots: Int? = nil) {
-        self.dots = dots
-        let spoken = dots.map { "距下一句约 \(6 - $0) 秒" } ?? text
+                position: Double = 0, moving: Bool, cue: EntryCue? = nil) {
+        self.cue = cue
+        let spoken = cue.map { "距下一句约 \(6 - $0.dots(at: position)) 秒" } ?? text
         setAccessibilityLabel(spoken.isEmpty ? "显示播放进度" : "\(spoken)，显示播放进度")
         if bright.string != text {
             bright = NSAttributedString(string: text, attributes: [
@@ -356,7 +360,6 @@ private final class LyricLine: NSButton {
             inactive.addAttribute(.foregroundColor, value: NSColor(white: 0.45, alpha: 1),
                                   range: NSRange(location: 0, length: inactive.length))
             dim = inactive
-            layout = CTLineCreateWithAttributedString(bright)
             changedAt = ProcessInfo.processInfo.systemUptime
         }
         self.lyric = lyric
@@ -365,7 +368,7 @@ private final class LyricLine: NSButton {
         self.position = position
         sampledAt = ProcessInfo.processInfo.systemUptime
         drawingMoves = moving
-        let animate = moving && ((karaoke && lyric != nil) || bright.size().width > bounds.width - 16)
+        let animate = moving && (cue != nil || (karaoke && lyric != nil) || bright.size().width > bounds.width - 16)
         if animate && animation == nil {
             animation = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in
                 self?.needsDisplay = true
@@ -378,17 +381,23 @@ private final class LyricLine: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if let dots {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = drawingMoves ? max(0, now - sampledAt) : 0
+        let playhead = position + elapsed
+        if let cue {
+            let opacity = cue.opacity(at: playhead)
+            guard opacity > 0 else { return }
+            let dots = cue.dots(at: playhead)
             let diameter: CGFloat = 8
             for index in 0..<5 {
                 let dot = NSRect(x: bounds.midX + CGFloat(index - 2) * 15 - diameter / 2,
                                  y: bounds.midY - diameter / 2, width: diameter, height: diameter)
                 let path = NSBezierPath(ovalIn: dot)
                 if index < dots {
-                    NSColor(white: 0.94, alpha: 1).setFill()
+                    NSColor(white: 0.94, alpha: opacity).setFill()
                     path.fill()
                 } else {
-                    NSColor(white: 0.61, alpha: 1).setStroke()
+                    NSColor(white: 0.61, alpha: opacity).setStroke()
                     path.lineWidth = 1.25
                     path.stroke()
                 }
@@ -399,17 +408,9 @@ private final class LyricLine: NSButton {
         let gap: CGFloat = 8
         let width = max(0, bounds.width - gap * 2)
         let overflow = max(0, size.width - width)
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = drawingMoves ? min(0.25, now - sampledAt) : 0
-        let playhead = position + elapsed
         var litWidth: CGFloat = size.width
         if karaoke, let lyric {
-            let progress = lyric.highlight(at: playhead, until: nextLine)
-            let current = min(bright.length, progress.index + Int(progress.fraction))
-            let fraction = CGFloat(progress.fraction - floor(progress.fraction))
-            let left = CTLineGetOffsetForStringIndex(layout, current, nil)
-            let right = CTLineGetOffsetForStringIndex(layout, min(bright.length, current + 1), nil)
-            litWidth = max(0, min(size.width, left + (right - left) * fraction))
+            litWidth = size.width * CGFloat(lyric.highlight(at: playhead, until: nextLine))
         }
         let lineElapsed = lyric.map { playhead - $0.time } ?? (drawingMoves ? now - changedAt : 0)
         let shift = karaoke && lyric != nil
@@ -749,7 +750,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: true) { [weak self] _ in self?.tick() }
         if !demo {
             let controlsTimer = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in self?.syncPlayerControls() }
             controlsTimer.tolerance = 0.02
@@ -927,7 +928,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restart.frame = CGRect(x: 122, y: 27, width: 100, height: 26)
         content.addSubview(restart)
         restartPreview()
-        model.timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak window, weak model] _ in
+        model.timer = Timer.scheduledTimer(withTimeInterval: 0.10, repeats: true) { [weak window, weak model] _ in
             if window?.isVisible == true { model?.tick() }
         }
         window.center()
@@ -1976,8 +1977,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let index = lyrics.lastIndex(where: { $0.time <= position })
         let line = index.map { lyrics[$0] }
         let nextTime = index.flatMap { $0 + 1 < lyrics.count ? lyrics[$0 + 1].time : nil }
-        let nextSungTime = lyrics.first(where: { $0.time > position && !$0.text.isEmpty })?.time
-        let dots = usesKaraoke && showsCue ? cueDots(at: position, after: line, next: nextSungTime) : nil
+        let karaoke = usesKaraoke
+        let cue = karaoke && showsCue ? EntryCue(at: position, after: line, next: lyrics[(index.map { $0 + 1 } ?? 0)...]
+            .first(where: { !$0.text.isEmpty })?.time) : nil
         let text: String
         if let line { text = line.text.isEmpty ? "♪" : line.text }
         else if player == .music, let music, currentID != nil { text = music.title }
@@ -1995,8 +1997,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             let visibleLine = line.flatMap { $0.text.isEmpty ? nil : $0 }
-            display.update(text, lyric: visibleLine, nextLine: nextTime, karaoke: usesKaraoke,
-                           position: position, moving: playing && visibleLine != nil && dots == nil, dots: dots)
+            display.update(text, lyric: visibleLine, nextLine: nextTime, karaoke: karaoke,
+                           position: position, moving: playing && (visibleLine != nil || cue != nil), cue: cue)
         }
     }
 
@@ -2094,20 +2096,29 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-ico
     precondition(fixture.count == 3 && abs(fixture[1].time - 3.15) < 0.001 && fixture[2].text.isEmpty)
     let timed = parseYRC("[1000,2100](1000,1000,0)晚风(2200,900,0)吹过")
     precondition(timed.count == 1 && timed[0].text == "晚风吹过")
-    precondition(timed[0].highlight(at: 1.5, until: nil).fraction == 1)
-    precondition(timed[0].highlight(at: 2.1, until: nil).index == 2)
-    precondition(timed[0].highlight(at: 3.1, until: nil).index == 4)
-    precondition(abs(fixture[0].highlight(at: 2.525, until: fixture[1].time).fraction - 1) < 0.001)
+    precondition(abs(timed[0].end(before: nil) - 3.1) < 0.001)
+    for step in 1...3 {
+        let fraction = Double(step) / 4
+        precondition(abs(timed[0].highlight(at: 1 + 2.1 * fraction, until: nil) - fraction) < 0.001)
+    }
+    precondition(timed[0].highlight(at: 3.1, until: 2.8) == 1)
+    precondition(abs(fixture[0].highlight(at: 2.525, until: fixture[1].time) - 0.5) < 0.001)
+    precondition(fixture[0].end(before: 12) == fixture[0].time + 4)
     precondition(abs(lyricPosition(1, offsetTenths: 1) - 1.1) < 0.001)
     precondition(abs(lyricPosition(1, offsetTenths: -1) - 0.9) < 0.001)
-    precondition(cueDots(at: 0, after: nil, next: 5) == 1)
-    precondition(cueDots(at: 4.5, after: nil, next: 5) == 5)
-    precondition(cueDots(at: 5, after: nil, next: 5) == nil)
-    precondition(cueDots(at: 4, after: fixture[1], next: 5) == nil)
+    let cue = EntryCue(at: 0, after: nil, next: 5)!
+    precondition((0..<5).map { cue.dots(at: Double($0)) } == [1, 2, 3, 4, 5])
+    precondition(cue.dots(at: 3.999) == 4 && cue.dots(at: 4) == 5)
+    precondition(cue.opacity(at: 4.5) == 1)
+    precondition(abs(cue.opacity(at: 4.7) - 0.5) < 0.001)
+    precondition(cue.opacity(at: 4.85) == 0)
+    precondition(EntryCue(at: 5, after: nil, next: 5) == nil)
+    precondition(EntryCue(at: 4, after: fixture[1], next: 5) == nil)
+    precondition(EntryCue(at: 7, after: timed[0], next: 12) != nil)
     precondition(karaokeShift(litWidth: 300, visibleWidth: 400, overflow: 100) == 0)
     precondition(karaokeShift(litWidth: 390, visibleWidth: 400, overflow: 100) == 42)
     let player = NetEaseState<Playback>(marker: "lastPlaying", maxEncodedLength: 1_024) { $0.id != nil }.read()
-    print("LRC and YRC timing checks passed. NetEase cached state readable: \(player != nil). NetEase audio active: \(LyricsAudioIsPlaying()).")
+    print("LRC, YRC, linear highlighting and entry-cue timing checks passed. NetEase cached state readable: \(player != nil). NetEase audio active: \(LyricsAudioIsPlaying()).")
 } else if CommandLine.arguments.contains("--check-controls") {
     let brightness = LyricsReadBrightness()
     let volume = LyricsReadVolume()
