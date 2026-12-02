@@ -250,6 +250,7 @@ private func resolvedSymbol(_ symbol: String, color: NSColor, pointSize: CGFloat
 
 private final class PlaybackButton: NSButton {
     private let glyph = NSImageView()
+    private var lastTouch = -Double.infinity
     private static let restingBackground = NSColor(white: 0.21, alpha: 1)
 
     convenience init(symbol: String, label: String, frame: NSRect, target: AnyObject, action: Selector) {
@@ -286,6 +287,17 @@ private final class PlaybackButton: NSButton {
     }
 
     func acknowledgePress() {
+        lastTouch = ProcessInfo.processInfo.systemUptime
+        flash()
+    }
+
+    func acknowledgeStateChange() {
+        guard !isHiddenOrHasHiddenAncestor,
+              ProcessInfo.processInfo.systemUptime - lastTouch >= 0.9 else { return }
+        flash()
+    }
+
+    private func flash() {
         let flash = CABasicAnimation(keyPath: "backgroundColor")
         flash.fromValue = NSColor(white: 0.35, alpha: 1).cgColor
         flash.toValue = Self.restingBackground.cgColor
@@ -405,7 +417,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         ["playOrder", "playCycle", "playOneCycle", "playRandom", "playAi", "playFm"].contains($0.playingMode)
     }
     private let display = LyricLine()
+    private var previousButton: PlaybackButton?
     private var playButton: PlaybackButton?
+    private var nextButton: PlaybackButton?
     private var likeButton: PlaybackButton?
     private var modeButton: PlaybackButton?
     private var musicOptions: NSView?
@@ -434,7 +448,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         let duration: Double
         let position: Double
         let playing: Bool
-        let liked: Bool
+        let liked: Bool?
         let mode: PlayMode?
         let embeddedLyrics: String?
         let sampledAt = ProcessInfo.processInfo.systemUptime
@@ -450,7 +464,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             self.duration = duration
             self.position = position
             playing = data["playing"] as? Bool ?? false
-            liked = data["liked"] as? Bool ?? false
+            liked = data["liked"] as? Bool
             mode = (data["mode"] as? String).flatMap(PlayMode.init(rawValue:))
             embeddedLyrics = data["lyrics"] as? String
         }
@@ -478,6 +492,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private var playing = false
     private var menuPlaying: Bool?
     private var liked = false
+    private var requestedFavorite: Bool?
+    private var favoriteRequest = 0
+    private var favoriteConfirmationDeadline: TimeInterval?
+    private var lastTrackPress = -Double.infinity
     private var selectedPlayMode: PlayMode?
     private var requestedPlayMode: PlayMode?
     private var playModeRequest = 0
@@ -865,7 +883,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private func updateControls() {
         guard let row = controls else { return }
         row.subviews = []
+        previousButton = nil
         playButton = nil
+        nextButton = nil
         likeButton = nil
         modeButton = nil
         playbackStrip = nil
@@ -891,7 +911,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                                          frame: CGRect(x: x, y: 0, width: width, height: 30),
                                          target: self, action: action)
             leftStrip.addSubview(control)
+            if action == #selector(previousTrack(_:)) { previousButton = control }
             if action == #selector(togglePlayback(_:)) { playButton = control }
+            if action == #selector(nextTrack(_:)) { nextButton = control }
         }
         let optionsArrow = button("chevron.right", label: "展开音乐选项",
                                   frame: CGRect(x: 216, y: 0, width: 16, height: 30),
@@ -1050,7 +1072,35 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     @objc private func previousTrack(_ sender: PlaybackButton) { sendPlayerCommand(.previous, from: sender) }
     @objc private func togglePlayback(_ sender: PlaybackButton) { sendPlayerCommand(.togglePlayback, from: sender) }
     @objc private func nextTrack(_ sender: PlaybackButton) { sendPlayerCommand(.next, from: sender) }
-    @objc private func likeTrack(_ sender: PlaybackButton) { sendPlayerCommand(.like, from: sender) }
+    @objc private func likeTrack(_ sender: PlaybackButton) {
+        guard !demo, player == .music else {
+            sendPlayerCommand(.like, from: sender)
+            return
+        }
+        guard let music, currentID == "music:\(music.id)", music.liked != nil else { return }
+        sender.acknowledgePress()
+        let desired = !(requestedFavorite ?? liked)
+        favoriteRequest += 1
+        let request = favoriteRequest
+        requestedFavorite = desired
+        favoriteConfirmationDeadline = nil
+        updatePlayerGlyphs()
+        playerCommands.async { [weak self] in
+            let success = LyricsSetMusicFavorite(desired, music.id)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.favoriteRequest == request {
+                    if success {
+                        self.favoriteConfirmationDeadline = ProcessInfo.processInfo.systemUptime + 2.5
+                    } else {
+                        self.requestedFavorite = nil
+                        self.updatePlayerGlyphs()
+                    }
+                }
+                self.refreshMusic()
+            }
+        }
+    }
 
     @objc private func cyclePlayMode(_ sender: PlaybackButton) {
         sender.acknowledgePress()
@@ -1136,6 +1186,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                 }
                 if previouslyShown != self.visiblePlayMode {
                     self.updatePlayerGlyphs()
+                    if previouslyShown != nil && self.requestedPlayMode == nil && !force {
+                        self.modeButton?.acknowledgeStateChange()
+                    }
                 }
             }
         }
@@ -1144,10 +1197,11 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private func updatePlayerGlyphs() {
         let canPause = menuPlaying ?? playing
         playButton?.setGlyph(canPause ? "pause.fill" : "play.fill", label: canPause ? "暂停" : "播放")
-        if liked {
-            likeButton?.setGlyph("heart.fill", label: "取消喜欢", color: NSColor(srgbRed: 0.99, green: 0.23, blue: 0.31, alpha: 1))
+        if requestedFavorite ?? liked {
+            let label = player == .music ? "取消喜爱" : "取消喜欢"
+            likeButton?.setGlyph("heart.fill", label: label, color: NSColor(srgbRed: 0.99, green: 0.23, blue: 0.31, alpha: 1))
         } else {
-            likeButton?.setGlyph("heart", label: "喜欢歌曲")
+            likeButton?.setGlyph("heart", label: player == .music ? "标记为喜爱" : "喜欢歌曲")
         }
         let visibleMode = visiblePlayMode
         modeButton?.setGlyph(visibleMode?.symbol ?? "ellipsis", label: visibleMode?.title ?? "正在读取播放模式")
@@ -1168,20 +1222,25 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                 let wasLiked = self.liked
                 self.netEaseMenuPlaying = state.playing == .unknown ? nil : state.playing == .on
                 self.menuPlaying = self.netEaseMenuPlaying
-                self.liked = state.liked == .on
+                if state.liked != .unknown { self.liked = state.liked == .on }
                 let playbackChanged = self.netEaseMenuPlaying.map { $0 != self.playing } ?? false
                 if playbackChanged, let playing = self.netEaseMenuPlaying {
                     self.setPlaybackRunning(playing, at: sampledAt)
+                    self.playButton?.acknowledgeStateChange()
                     self.renderLyrics(at: ProcessInfo.processInfo.systemUptime)
                 } else if self.menuPlaying != wasPlaying || self.liked != wasLiked {
                     self.updatePlayerGlyphs()
                 }
+                if self.liked != wasLiked && self.currentID != nil { self.likeButton?.acknowledgeStateChange() }
             }
         }
     }
 
     private func sendPlayerCommand(_ command: LyricsPlayerCommand, from sender: PlaybackButton) {
         sender.acknowledgePress()
+        if command == .previous || command == .next {
+            lastTrackPress = ProcessInfo.processInfo.systemUptime
+        }
         if demo {
             if command == .togglePlayback {
                 setPlaybackRunning(!playing, at: ProcessInfo.processInfo.systemUptime)
@@ -1228,7 +1287,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         if let panel { LyricsHideBar(panel) }
         display.removeFromSuperview()
         display.update("", moving: false)
+        previousButton = nil
         playButton = nil
+        nextButton = nil
         likeButton = nil
         modeButton = nil
         musicOptions = nil
@@ -1292,6 +1353,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         }
         let priorID = music?.id
         let request = playModeRequest
+        let favoriteRevision = favoriteRequest
         lastMusicRead = ProcessInfo.processInfo.systemUptime
         if !force { readingMusic = true }
         playerCommands.async { [weak self] in
@@ -1306,22 +1368,38 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                 }
                 guard self.usesMusic else { return }
                 let previous = self.visiblePlayMode
+                let previousFavorite = self.requestedFavorite ?? self.liked
                 self.music = snapshot
                 if let text = snapshot?.embeddedLyrics { self.musicEmbeddedLyrics = text }
                 if force && self.player == .music && snapshot?.mode != nil && request == self.playModeRequest {
                     self.requestedPlayMode = nil
                     self.playModeConfirmationDeadline = nil
                 }
+                if force && self.player == .music && snapshot?.liked != nil && favoriteRevision == self.favoriteRequest &&
+                    self.favoriteConfirmationDeadline != nil {
+                    self.requestedFavorite = nil
+                    self.favoriteConfirmationDeadline = nil
+                }
                 let now = ProcessInfo.processInfo.systemUptime
                 self.updatePlayback(at: now)
-                if force && previous != self.visiblePlayMode { self.updatePlayerGlyphs() }
+                if force && (previous != self.visiblePlayMode || previousFavorite != (self.requestedFavorite ?? self.liked)) {
+                    self.updatePlayerGlyphs()
+                }
                 self.renderLyrics(at: now)
             }
         }
     }
 
-    private func selectTrack(_ id: String?) {
+    private func selectTrack(_ id: String?, flash: Bool = false) {
         guard currentID != id else { return }
+        if flash && id != nil && currentID != nil &&
+            ProcessInfo.processInfo.systemUptime - lastTrackPress >= 1.3 {
+            previousButton?.acknowledgeStateChange()
+            nextButton?.acknowledgeStateChange()
+        }
+        requestedFavorite = nil
+        favoriteConfirmationDeadline = nil
+        favoriteRequest += 1
         request?.cancel()
         currentID = id
         songLyrics = SongLyrics()
@@ -1350,7 +1428,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
            (music.playing && (!active || front == "com.apple.Music" || (player == .music && front != "com.netease.163music"))) ||
             (!active && (front == "com.apple.Music" || player == .music || !netEaseRunning)) {
             let previousMode = visiblePlayMode
-            let changed = player != .music || playing != music.playing || liked != music.liked || selectedPlayMode != music.mode
+            let samePlayer = player == .music
+            let trackID = "music:\(music.id)"
+            let isSameSong = currentID == trackID
+            let playbackChanged = playing != music.playing
+            let previousFavorite = requestedFavorite ?? liked
+            let newFavorite = music.liked ?? (isSameSong ? liked : false)
+            let changed = !samePlayer || playbackChanged || liked != newFavorite || selectedPlayMode != music.mode || !isSameSong
             if player != .music {
                 playModeRequest += 1
                 requestedPlayMode = nil
@@ -1361,19 +1445,30 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             anchorTime = music.sampledAt
             playing = music.playing
             menuPlaying = music.playing
-            liked = music.liked
+            liked = newFavorite
+            if music.liked == requestedFavorite || (favoriteConfirmationDeadline ?? .infinity) <= now {
+                requestedFavorite = nil
+                favoriteConfirmationDeadline = nil
+            }
             selectedPlayMode = music.mode
             if selectedPlayMode == requestedPlayMode || (playModeConfirmationDeadline ?? .infinity) <= now {
                 requestedPlayMode = nil
                 playModeConfirmationDeadline = nil
             }
-            selectTrack("music:\(music.id)")
+            selectTrack(trackID, flash: samePlayer)
             if !lyricsAttempted {
                 lyricsAttempted = true
                 songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics))
                 if songLyrics.ordinary.isEmpty && usesOnlineLyrics { loadMusicLyrics(music) }
             }
-            if changed || previousMode != visiblePlayMode { updatePlayerGlyphs() }
+            if changed || previousMode != visiblePlayMode || previousFavorite != (requestedFavorite ?? liked) {
+                updatePlayerGlyphs()
+            }
+            if samePlayer && isSameSong {
+                if playbackChanged { playButton?.acknowledgeStateChange() }
+                if previousFavorite != (requestedFavorite ?? liked) { likeButton?.acknowledgeStateChange() }
+                if previousMode != nil && previousMode != visiblePlayMode { modeButton?.acknowledgeStateChange() }
+            }
             return
         }
         var newNetEasePosition = false
@@ -1404,7 +1499,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                 anchor = state.current
                 anchorTime = now
             }
-            selectTrack(state.id)
+            selectTrack(state.id, flash: !playerChanged)
         } else {
             selectTrack(nil)
         }

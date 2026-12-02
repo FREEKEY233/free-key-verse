@@ -98,15 +98,17 @@ NSDictionary<NSString *, id> *LyricsReadMusicState(NSString *knownTrack) {
         NSString *artist = musicTrackText(track, 'pArt');
         NSString *album = musicTrackText(track, 'pAlb');
         NSNumber *duration = musicTrackNumber(track, 'pDur');
-        NSString *identifier = [NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%.1f",
-                                persistentID, title, artist, album, duration.doubleValue];
+        // Music can assign a different persistent ID when a catalog track is added to the library.
+        NSString *identifier = [NSString stringWithFormat:@"%@\n%@\n%@\n%.1f",
+                                title, artist, album, duration.doubleValue];
         metadata = @{@"id": identifier, @"title": title, @"artist": artist, @"album": album,
                      @"persistentID": persistentID, @"duration": duration};
     }
     OSType repeatMode = music.songRepeat;
     NSMutableDictionary *data = [metadata mutableCopy];
     data[@"playing"] = @(state == 'kPSP');
-    data[@"liked"] = musicTrackNumber(track, 'pLov');
+    id favorite = [[track propertyWithCode:'pLov'] get];
+    if ([favorite isKindOfClass:NSNumber.class]) data[@"liked"] = favorite;
     data[@"mode"] = music.shuffleEnabled ? @"playRandom" :
         repeatMode == 'kAll' ? @"playCycle" : repeatMode == 'kRp1' ? @"playOneCycle" : @"playOrder";
     if (![metadata[@"id"] isEqualToString:knownTrack]) data[@"lyrics"] = musicTrackText(track, 'pLyr');
@@ -136,6 +138,20 @@ BOOL LyricsSendMusicCommand(LyricsPlayerCommand command) {
         case LyricsPlayerCommandShuffle: music.songRepeat = 'kRpO'; music.shuffleEnabled = YES; break;
     }
     return music.lastError == nil;
+}
+
+BOOL LyricsSetMusicFavorite(BOOL favorited, NSString *trackID) {
+    SBApplication *music = runningMusic();
+    if (!music) return NO;
+    SBObject *track = [music.currentTrack get];
+    if (![track isKindOfClass:SBObject.class]) return NO;
+    NSString *identity = [NSString stringWithFormat:@"%@\n%@\n%@\n%.1f",
+                          musicTrackText(track, 'pnam'), musicTrackText(track, 'pArt'),
+                          musicTrackText(track, 'pAlb'), musicTrackNumber(track, 'pDur').doubleValue];
+    if (![identity isEqualToString:trackID]) return NO;
+    SBObject *favorite = [track propertyWithCode:'pLov'];
+    [favorite setTo:@(favorited)];
+    return favorite.lastError == nil;
 }
 
 static void *touchBarFramework(void) {
