@@ -30,4 +30,5 @@ OSStatus LyricsMusicPermission(BOOL prompt);
 NSDictionary<NSString *, id> * _Nullable LyricsReadMusicState(NSString * _Nullable knownTrack);
 BOOL LyricsSendMusicCommand(LyricsPlayerCommand command);
 BOOL LyricsSetMusicFavorite(BOOL favorited, NSString *trackID);
+BOOL LyricsSeekMusic(double position, NSString *trackID);
 NS_ASSUME_NONNULL_END

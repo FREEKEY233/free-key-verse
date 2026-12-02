@@ -4,6 +4,8 @@ import Darwin
 import QuartzCore
 import CoreText
 import ServiceManagement
+import CryptoKit
+import UniformTypeIdentifiers
 
 struct Playback: Decodable {
     let resourceId: String?
@@ -237,6 +239,24 @@ func parseLRC(_ source: String) -> [Lyric] {
     }.sorted { $0.time < $1.time }
 }
 
+private func lyricPosition(_ position: Double, offsetTenths: Int) -> Double {
+    position + Double(offsetTenths) / 10
+}
+
+private func cueDots(at position: Double, after line: Lyric?, next: Double?) -> Int? {
+    guard let next, next - position > 0, next - position <= 5 else { return nil }
+    if let line, !line.text.isEmpty {
+        let end = line.words.last?.end ?? line.time + 4
+        guard next - end >= 5, position >= end else { return nil }
+    }
+    return min(5, max(1, 6 - Int(ceil(next - position))))
+}
+
+private func karaokeShift(litWidth: CGFloat, visibleWidth: CGFloat, overflow: CGFloat) -> CGFloat {
+    let lookahead = min(52, visibleWidth * 0.15)
+    return min(overflow, max(0, litWidth - (visibleWidth - lookahead)))
+}
+
 private func resolvedSymbol(_ symbol: String, color: NSColor, pointSize: CGFloat) -> NSImage? {
     guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold)) else { return nil }
@@ -319,11 +339,21 @@ private final class LyricLine: NSView {
     private var changedAt = ProcessInfo.processInfo.systemUptime
     private var animation: Timer?
     private var drawingMoves = false
+    private var dots: Int?
+    var openTimeline: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {}
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { openTimeline?() }
+    }
 
     override var intrinsicContentSize: NSSize { NSSize(width: 464, height: 30) }
 
     func update(_ text: String, lyric: Lyric? = nil, nextLine: Double? = nil, karaoke: Bool = false,
-                position: Double = 0, moving: Bool) {
+                position: Double = 0, moving: Bool, dots: Int? = nil) {
+        self.dots = dots
+        setAccessibilityLabel(dots.map { "距下一句约 \(6 - $0) 秒" } ?? text)
         if bright.string != text {
             bright = NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: 17, weight: .medium),
@@ -355,6 +385,17 @@ private final class LyricLine: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let dots {
+            for index in 0..<5 {
+                let color = index < dots ? NSColor(srgbRed: 0.78, green: 0.70, blue: 0.82, alpha: 0.88)
+                    : NSColor(white: 0.78, alpha: 0.22)
+                color.setFill()
+                let dot = NSRect(x: bounds.midX + CGFloat(index - 2) * 9 - 1.75, y: bounds.midY - 1.75,
+                                 width: 3.5, height: 3.5)
+                NSBezierPath(ovalIn: dot).fill()
+            }
+            return
+        }
         let size = bright.size()
         let gap: CGFloat = 8
         let width = max(0, bounds.width - gap * 2)
@@ -373,7 +414,7 @@ private final class LyricLine: NSView {
         }
         let lineElapsed = lyric.map { playhead - $0.time } ?? (drawingMoves ? now - changedAt : 0)
         let shift = karaoke && lyric != nil
-            ? min(overflow, max(0, litWidth - width * 0.55))
+            ? karaokeShift(litWidth: litWidth, visibleWidth: width, overflow: overflow)
             : min(overflow, max(0, lineElapsed - 0.8) * 33)
         let x = overflow > 0 ? gap - shift : (bounds.width - size.width) / 2
         let origin = NSPoint(x: x, y: (bounds.height - size.height) / 2)
@@ -403,7 +444,7 @@ private final class LyricLine: NSView {
     }
 }
 
-final class LyricsApp: NSObject, NSApplicationDelegate {
+final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // The hardware screenshot is 2008 pixels at 2× on this MacBook Pro.
     private let rowWidth: CGFloat = 1004
     private let stripWidth: CGFloat = 232
@@ -427,7 +468,27 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private var playbackStrip: NSView?
     private var showsMusicOptions = false
     private var controls: NSView?
-    private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var statusLine: NSMenuItem?
+    private var trackMenuItem: NSMenuItem?
+    private var refreshMenuItem: NSMenuItem?
+    private var sourceChoices: [NSMenuItem] = []
+    private var lyricsOffsetItem: NSMenuItem?
+    private var clearOverrideItem: NSMenuItem?
+    private var timeline: VerseTimeline?
+    private let preferenceKey = "LyricTrackOffsets"
+    private let cueKey = "KaraokeEntryCue"
+    private var offsetTenths = 0
+    private var localLyrics: [Lyric]?
+    private var lyricsFailure: String?
+    private var lyricsRequestRevision = 0
+    private var musicPermissionStatus: OSStatus?
+    private var netEaseRunning = false
+    private var musicRunning = false
+    private var lastNetEaseTrackCommand = -Double.infinity
+    private var previewApp: LyricsApp?
+    private var previewWindow: NSWindow?
+    private var previewHeart: VerseHeartPreview?
     private var panel: NSTouchBar?
     private var touchBarAvailable = true
     private var timer: Timer?
@@ -438,8 +499,11 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private var encryptedState: Data?
     private var netEaseTrack: Playback?
     private var netEaseMenuPlaying: Bool?
-    private enum Player { case netEase, music }
+    private enum Player: String {
+        case netEase = "网易云", music = "Apple Music"
+    }
     private var player: Player = .netEase
+    private var preferredPlayer: Player?
     private struct MusicSnapshot {
         let id: String
         let title: String
@@ -480,8 +544,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private let overrideNetEaseKey = "AlwaysUseFreeKeyVerseInNetEase"
     private let karaokeKey = "KaraokeMode"
     private var usesKaraoke: Bool {
-        demo ? CommandLine.arguments.contains("--karaoke-demo") : UserDefaults.standard.bool(forKey: karaokeKey)
+        if preview { return previewKaraoke }
+        return demo ? CommandLine.arguments.contains("--karaoke-demo") : UserDefaults.standard.bool(forKey: karaokeKey)
     }
+    private var showsCue: Bool { preview || UserDefaults.standard.object(forKey: cueKey) as? Bool != false }
     private var usesMusic: Bool { UserDefaults.standard.bool(forKey: musicKey) }
     private var usesOnlineLyrics: Bool { UserDefaults.standard.bool(forKey: onlineLyricsKey) }
     private var musicToggle: NSMenuItem?
@@ -519,6 +585,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private struct SongLyrics {
         var ordinary: [Lyric] = []
         var wordTimed: [Lyric] = []
+        var source: String?
 
         func lines(karaoke: Bool) -> [Lyric] {
             if !wordTimed.isEmpty && (karaoke || ordinary.isEmpty) { return wordTimed }
@@ -529,7 +596,18 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private var cache: [String: SongLyrics] = [:]
     private var lyricsAttempted = false
     private var lastStateRead = 0.0
-    private let demo = CommandLine.arguments.contains("--demo")
+    private let preview: Bool
+    private var previewKaraoke = true
+    private var demo: Bool { preview || CommandLine.arguments.contains("--demo") }
+
+    init(preview: Bool = false) {
+        self.preview = preview
+        super.init()
+    }
+
+    private var activeLyrics: [Lyric] { localLyrics ?? songLyrics.lines(karaoke: usesKaraoke) }
+    private var hasLocalOverride: Bool { localLyrics != nil }
+    private var targetPlayer: Player { preferredPlayer ?? player }
 
     private enum PlayMode: String {
         case order = "playOrder"
@@ -588,14 +666,49 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         status.button?.toolTip = "FreeKey Verse"
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
+        statusLine = menu.addItem(withTitle: "正在读取播放器…", action: nil, keyEquivalent: "")
+        statusLine?.isEnabled = false
+        let sourceItem = menu.addItem(withTitle: "跟随播放器", action: nil, keyEquivalent: "")
+        let sourceMenu = NSMenu()
+        sourceMenu.autoenablesItems = false
+        for (index, title) in ["自动切换", "仅跟随网易云", "仅跟随 Apple Music"].enumerated() {
+            let item = sourceMenu.addItem(withTitle: title, action: #selector(choosePlayer(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            sourceChoices.append(item)
+        }
+        sourceItem.submenu = sourceMenu
+        refreshMenuItem = menu.addItem(withTitle: "刷新状态", action: #selector(refreshStatus(_:)), keyEquivalent: "")
+        refreshMenuItem?.target = self
+        let trackItem = menu.addItem(withTitle: "这首歌的歌词", action: nil, keyEquivalent: "")
+        trackMenuItem = trackItem
+        let trackMenu = NSMenu()
+        trackMenu.autoenablesItems = false
+        lyricsOffsetItem = trackMenu.addItem(withTitle: "同步偏移 0.0 秒", action: nil, keyEquivalent: "")
+        lyricsOffsetItem?.isEnabled = false
+        for (title, tenths) in [("歌词早一点（0.1 秒）", 1), ("歌词晚一点（0.1 秒）", -1), ("还原同步偏移", 0)] {
+            let item = trackMenu.addItem(withTitle: title, action: #selector(changeLyricOffset(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = tenths
+        }
+        trackMenu.addItem(.separator())
+        trackMenu.addItem(withTitle: "指定本地 LRC…", action: #selector(chooseLocalLyrics), keyEquivalent: "").target = self
+        clearOverrideItem = trackMenu.addItem(withTitle: "清除本地 LRC", action: #selector(clearLocalLyrics), keyEquivalent: "")
+        clearOverrideItem?.target = self
+        trackItem.submenu = trackMenu
+        menu.addItem(.separator())
         menu.addItem(withTitle: "在 Touch Bar 显示", action: #selector(reopenPanel), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "刷新状态", action: #selector(refreshStatus(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "校准歌词中轴…", action: #selector(startCalibration), keyEquivalent: "").target = self
         menu.addItem(withTitle: "收起 Touch Bar 歌词", action: #selector(hidePanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "桌面演示…", action: #selector(openPreview), keyEquivalent: "").target = self
         menu.addItem(.separator())
         let karaoke = menu.addItem(withTitle: "KTV 跟唱模式", action: #selector(toggleKaraoke), keyEquivalent: "")
         karaoke.target = self
         karaoke.state = usesKaraoke ? .on : .off
+        let cue = menu.addItem(withTitle: "KTV 五点进唱提示", action: #selector(toggleCue(_:)), keyEquivalent: "")
+        cue.target = self
+        cue.state = showsCue ? .on : .off
         let override = menu.addItem(withTitle: "网易云前台也由 FreeKey Verse 显示", action: #selector(toggleNetEaseOverride), keyEquivalent: "")
         override.target = self
         override.state = UserDefaults.standard.bool(forKey: overrideNetEaseKey) ? .on : .off
@@ -645,7 +758,218 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             RunLoop.main.add(controlsTimer, forMode: .common)
         }
         tick()
+        if CommandLine.arguments.contains("--preview") { openPreview() }
     }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        let selected = preferredPlayer.map { $0 == .netEase ? 1 : 2 } ?? 0
+        for item in sourceChoices { item.state = item.tag == selected ? .on : .off }
+        trackMenuItem?.isEnabled = currentID != nil
+        clearOverrideItem?.isEnabled = hasLocalOverride
+        lyricsOffsetItem?.title = offsetTenths == 0 ? "同步偏移 0.0 秒"
+            : String(format: "当前歌词%@ %.1f 秒", offsetTenths > 0 ? "提前" : "延后", abs(Double(offsetTenths) / 10))
+        statusLine?.title = playerStatus()
+        if refreshMenuItem?.isEnabled == true && refreshMenuItem?.title.contains("已读回") != true &&
+            refreshMenuItem?.title.contains("未读到") != true {
+            refreshMenuItem?.title = "刷新状态（\(targetPlayer.rawValue)）"
+        }
+    }
+
+    private func playerStatus() -> String {
+        if targetPlayer == .music {
+            if !usesMusic { return "Apple Music · 请先开启接入" }
+            if !musicRunning { return "Apple Music · 播放器未打开" }
+            if musicPermissionStatus == -1743 || musicPermissionStatus == -1744 {
+                return "Apple Music · 请检查系统「自动化」授权"
+            }
+            if currentID == nil { return "Apple Music · 请在播放器选择一首歌" }
+        } else {
+            if !netEaseRunning {
+                return preferredPlayer == nil && !musicRunning ? "播放器未连接 · 请打开网易云或 Apple Music"
+                    : "网易云 · 播放器未连接"
+            }
+            if currentID == nil { return "网易云 · 等待播放器报告歌名" }
+            if !AXIsProcessTrusted() { return "网易云 · 播放控制需「辅助功能」授权" }
+        }
+        let source: String
+        if hasLocalOverride { source = "本地 LRC" }
+        else if !activeLyrics.isEmpty {
+            source = usesKaraoke && !songLyrics.wordTimed.isEmpty ? "逐词歌词" : songLyrics.source ?? "同步歌词"
+        } else if let lyricsFailure { source = lyricsFailure }
+        else if request != nil { source = "已连接 · 正在匹配歌词" }
+        else if targetPlayer == .music && !usesOnlineLyrics { source = "没有本地同步歌词 · 可指定 LRC" }
+        else { source = "已连接 · 未找到同步歌词" }
+        return "\(targetPlayer.rawValue) · \(source)"
+    }
+
+    @objc private func choosePlayer(_ item: NSMenuItem) {
+        preferredPlayer = item.tag == 1 ? .netEase : item.tag == 2 ? .music : nil
+        lastMusicRead = -.infinity
+        let now = ProcessInfo.processInfo.systemUptime
+        updatePlayback(at: now)
+        renderLyrics(at: now)
+        syncPlayerControls()
+        if refreshMenuItem?.isEnabled == true { refreshMenuItem?.title = "刷新状态（\(targetPlayer.rawValue)）" }
+    }
+
+    @objc private func toggleCue(_ item: NSMenuItem) {
+        UserDefaults.standard.set(!showsCue, forKey: cueKey)
+        item.state = showsCue ? .on : .off
+        renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    @objc private func changeLyricOffset(_ item: NSMenuItem) {
+        guard let currentID else { return }
+        offsetTenths = item.tag == 0 ? 0 : min(600, max(-600, offsetTenths + item.tag))
+        var offsets = UserDefaults.standard.dictionary(forKey: preferenceKey) as? [String: Int] ?? [:]
+        offsets[currentID] = offsetTenths == 0 ? nil : offsetTenths
+        UserDefaults.standard.set(offsets, forKey: preferenceKey)
+        renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func localLyricsURL(for id: String) throws -> URL {
+        let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                 appropriateFor: nil, create: true)
+            .appendingPathComponent("FreeKey Verse/Local Lyrics", isDirectory: true)
+        let key = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        return folder.appendingPathComponent(key).appendingPathExtension("lrc")
+    }
+
+    private func readLocalLyrics(_ url: URL) throws -> (String, [Lyric]) {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let limit = 512 * 1024
+        guard let bytes = try file.read(upToCount: limit + 1), bytes.count <= limit else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        let encodings: [String.Encoding] = [.utf8, .utf16, .utf16LittleEndian, .utf16BigEndian]
+        for encoding in encodings {
+            guard let text = String(data: bytes, encoding: encoding) else { continue }
+            let lines = parseLRC(text)
+            if lines.contains(where: { !$0.text.isEmpty }) { return (text, lines) }
+        }
+        if let text = CFStringCreateWithBytes(kCFAllocatorDefault, [UInt8](bytes), bytes.count,
+                                            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue), false) {
+            let string = text as String
+            let lines = parseLRC(string)
+            if lines.contains(where: { !$0.text.isEmpty }) { return (string, lines) }
+        }
+        throw CocoaError(.fileReadCorruptFile)
+    }
+
+    @objc private func chooseLocalLyrics() {
+        guard let id = currentID else { return }
+        let picker = NSOpenPanel()
+        picker.title = "为当前歌曲选一份带时间轴的 LRC"
+        picker.allowedContentTypes = [.init(filenameExtension: "lrc") ?? .plainText]
+        NSApp.activate()
+        picker.begin { [weak self, weak picker] result in
+            guard result == .OK, let self, let file = picker?.url else { return }
+            do {
+                let (text, lines) = try self.readLocalLyrics(file)
+                let destination = try self.localLyricsURL(for: id)
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                try Data(text.utf8).write(to: destination, options: .atomic)
+                if self.currentID == id {
+                    self.localLyrics = lines
+                    self.renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+                }
+            } catch {
+                self.showMessage("无法使用这份 LRC", "请选择可读取、有时间标签、大小不超过 512 KB 的歌词文件。原来的歌词设置已保留。")
+            }
+        }
+    }
+
+    @objc private func clearLocalLyrics() {
+        guard let currentID, hasLocalOverride else { return }
+        do {
+            try FileManager.default.removeItem(at: localLyricsURL(for: currentID))
+            localLyrics = nil
+            renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+        } catch {
+            showMessage("无法清除本地 LRC", error.localizedDescription)
+        }
+    }
+
+    @objc private func openPreview() {
+        if let previewWindow {
+            previewWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            return
+        }
+        let model = LyricsApp(preview: true)
+        previewApp = model
+        let width = rowWidth + 30
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: 162),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = "FreeKey Verse — Touch Bar 演示"
+        window.isReleasedWhenClosed = false
+        previewWindow = window
+        let content = NSView(frame: CGRect(x: 0, y: 0, width: width, height: 162))
+        window.contentView = content
+        let shell = NSView(frame: CGRect(x: 11, y: 72, width: rowWidth + 8, height: 48))
+        shell.wantsLayer = true
+        shell.layer?.backgroundColor = NSColor.black.cgColor
+        shell.layer?.cornerRadius = 9
+        content.addSubview(shell)
+        let row = NSView(frame: CGRect(x: 4, y: 9, width: rowWidth, height: 30))
+        shell.addSubview(row)
+        model.controls = row
+        let heart = VerseHeartPreview(frame: shell.bounds)
+        heart.isHidden = true
+        shell.addSubview(heart)
+        previewHeart = heart
+
+        let caption = NSTextField(labelWithString: "1004 × 30 点实机比例 · 使用当前歌词中轴 · 点击歌词试用进度条")
+        caption.frame = CGRect(x: 15, y: 131, width: rowWidth, height: 17)
+        caption.textColor = .secondaryLabelColor
+        content.addSubview(caption)
+        let mode = NSButton(checkboxWithTitle: "KTV 跟唱", target: self, action: #selector(previewMode(_:)))
+        mode.state = .on
+        mode.frame = CGRect(x: 15, y: 28, width: 105, height: 25)
+        content.addSubview(mode)
+        let restart = NSButton(title: "重播示范", target: self, action: #selector(restartPreview))
+        restart.frame = CGRect(x: 122, y: 27, width: 100, height: 26)
+        content.addSubview(restart)
+        let ripple = NSButton(title: "预览粉色爱心波纹", target: self, action: #selector(playPreviewHeart))
+        ripple.frame = CGRect(x: width - 183, y: 27, width: 168, height: 26)
+        content.addSubview(ripple)
+        restartPreview()
+        model.timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak window, weak model] _ in
+            if window?.isVisible == true { model?.tick() }
+        }
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    @objc private func previewMode(_ item: NSButton) {
+        previewApp?.previewKaraoke = item.state == .on
+        previewApp?.tick()
+    }
+
+    @objc private func restartPreview() {
+        guard let model = previewApp else { return }
+        let ordinary = parseLRC("""
+        [00:05]晚风轻轻掠过窗边
+        [00:09]一张旧车票藏在书里，晚风把路灯和远去的列车轻轻吹到了窗边，而我们还站在原地
+        [00:19]
+        [00:25]慢慢等它走远
+        """)
+        let precise = parseYRC("[5000,4000](5000,900,0)晚风(5900,900,0)轻轻(6800,1100,0)掠过(7900,1100,0)窗边")
+        model.songLyrics = SongLyrics(ordinary: ordinary, wordTimed: precise + ordinary.dropFirst())
+        model.anchor = 0
+        model.anchorTime = ProcessInfo.processInfo.systemUptime
+        model.playing = true
+        model.selectedPlayMode = .repeatAll
+        model.timeline = nil
+        model.adjustment = nil
+        model.updateControls()
+        model.tick()
+    }
+
+    @objc private func playPreviewHeart() { previewHeart?.play() }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
@@ -722,7 +1046,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         updateMusicMenu()
         if player == .music, let music {
             request?.cancel()
-            songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics))
+            request = nil
+            lyricsRequestRevision += 1
+            lyricsFailure = nil
+            songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics), source: "本地歌词")
             if songLyrics.ordinary.isEmpty && usesOnlineLyrics { loadMusicLyrics(music) }
             renderLyrics(at: ProcessInfo.processInfo.systemUptime)
         }
@@ -780,6 +1107,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showControlStrip() {
+        if preview { return }
         guard controlStripState == nil else { return }
         dismiss()
         controlStripState = .releasingLyrics(ProcessInfo.processInfo.systemUptime + 0.35)
@@ -899,6 +1227,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             renderAdjustment(adjustment, in: row)
             return
         }
+        if let timeline {
+            row.addSubview(timeline)
+            row.addSubview(button("xmark", label: "返回歌词",
+                                  frame: CGRect(x: rowWidth - 43, y: 0, width: 43, height: 30),
+                                  action: #selector(closeTimeline)))
+            return
+        }
         let leftStrip = controlStrip(at: 0, separators: [70, 142, 214, 258, 302], in: row)
         playbackStrip = leftStrip
         let items: [(String, String, CGFloat, CGFloat, Selector)] = [
@@ -940,6 +1275,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         likeButton = like
         modeButton = mode
         updatePlayerGlyphs()
+        display.openTimeline = { [weak self] in self?.openTimeline() }
         row.addSubview(display)
         updateMusicOptions()
 
@@ -964,6 +1300,67 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
                            action: #selector(showControlStrip))
         makeStripButton(right, symbol: "Chevron")
         strip.addSubview(right)
+    }
+
+    private func openTimeline() {
+        guard timeline == nil else { return }
+        guard preview || (player == .music && currentID != nil) else { return }
+        let duration = preview ? 30 : music?.duration ?? 0
+        guard duration > 0, duration <= 86_400 else { return }
+        timeline = VerseTimeline(frame: CGRect(x: 0, y: 0, width: rowWidth - 43, height: 30),
+                                 duration: duration, position: playbackPosition(at: ProcessInfo.processInfo.systemUptime),
+                                 preview: { [weak self] position in
+            guard let self else { return "" }
+            let time = lyricPosition(position, offsetTenths: self.offsetTenths)
+            return self.activeLyrics.last(where: { $0.time <= time })?.text ?? ""
+        }, commit: { [weak self] in self?.seek(to: $0) })
+        display.update("", moving: false)
+        updateControls()
+    }
+
+    @objc private func closeTimeline() {
+        timeline = nil
+        updateControls()
+        renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func seek(to position: Double) {
+        let session = timeline
+        if preview {
+            anchor = position
+            anchorTime = ProcessInfo.processInfo.systemUptime
+            finishSeek(session)
+            return
+        }
+        guard let music, currentID == "music:\(music.id)" else { closeTimeline(); return }
+        // Leave a small margin at the end so release doesn't advance to a different track.
+        let target = min(position, max(0, music.duration - 0.25))
+        playerCommands.async { [weak self] in
+            guard let self else { return }
+            let sent = LyricsSeekMusic(target, music.id)
+            // Streaming audio may report the old position until Music finishes seeking.
+            self.playerCommands.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                let verified = sent ? LyricsReadMusicState(music.id).flatMap(MusicSnapshot.init) : nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentID == "music:\(music.id)" else { return }
+                    if let verified, verified.id == music.id, abs(verified.position - target) <= 2 {
+                        self.music = verified
+                        self.updatePlayback(at: ProcessInfo.processInfo.systemUptime)
+                    } else if self.timeline === session {
+                        self.showMessage("Apple Music 未确认跳转", "请在「音乐」App 里确认当前播放位置。")
+                    }
+                    if self.timeline === session { self.closeTimeline() }
+                    self.refreshMusic()
+                }
+            }
+        }
+    }
+
+    private func finishSeek(_ session: VerseTimeline?) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, let session, self.timeline === session else { return }
+            self.closeTimeline()
+        }
     }
 
     private func makeStripButton(_ button: NSButton, symbol: String, flip: Bool = false) {
@@ -1129,28 +1526,35 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
 
     @objc private func refreshStatus(_ sender: NSMenuItem) {
         guard !demo else { return }
-        if player == .music {
-            sender.title = "正在刷新状态…"
+        let source = targetPlayer
+        if lyricsFailure != nil || (lyricsAttempted && activeLyrics.isEmpty && request == nil) {
+            lyricsAttempted = false
+            lyricsFailure = nil
+        }
+        if source == .music {
+            sender.title = "正在刷新 Apple Music…"
             sender.isEnabled = false
             refreshMusic(manual: sender)
             return
         }
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.163music").isEmpty else {
-            finishStatusRefresh(sender, mode: nil)
+            finishStatusRefresh(sender, source: .netEase, mode: nil)
             return
         }
-        sender.title = "正在刷新状态…"
+        sender.title = "正在刷新网易云…"
         sender.isEnabled = false
+        lastStateRead = -.infinity
+        updatePlayback(at: ProcessInfo.processInfo.systemUptime)
         refreshPlayerMenu()
         refreshPlayMode(manual: sender)
     }
 
-    private func finishStatusRefresh(_ item: NSMenuItem, mode: PlayMode?) {
-        let feedback = mode.map { "刷新状态（已读回：\($0.title)）" } ?? "刷新状态（未读到模式）"
+    private func finishStatusRefresh(_ item: NSMenuItem, source: Player, mode: PlayMode?) {
+        let feedback = "刷新状态（\(source.rawValue) · \(mode.map { "已读回\($0.title)" } ?? "未读到模式")）"
         item.title = feedback
         item.isEnabled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak item] in
-            if item?.title == feedback { item?.title = "刷新状态" }
+            if item?.title == feedback { item?.title = "刷新状态（\(source.rawValue)）" }
         }
     }
 
@@ -1159,7 +1563,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private func refreshPlayMode(manual: NSMenuItem? = nil) {
         let force = manual != nil
         guard !demo, player == .netEase,
-              force || (!readingPlayMode && ((showsMusicOptions && modeButton != nil) || requestedPlayMode != nil)) else { return }
+              force || (!readingPlayMode && ((showsMusicOptions && modeButton != nil) || requestedPlayMode != nil)) else {
+            if let manual { finishStatusRefresh(manual, source: .netEase, mode: nil) }
+            return
+        }
         if !force { readingPlayMode = true }
         lastModeRead = ProcessInfo.processInfo.systemUptime
         let request = playModeRequest
@@ -1169,7 +1576,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if let manual {
-                    self.finishStatusRefresh(manual, mode: self.player == .netEase ? mode : nil)
+                    self.finishStatusRefresh(manual, source: .netEase, mode: mode)
                 } else {
                     self.readingPlayMode = false
                 }
@@ -1250,10 +1657,15 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             renderLyrics(at: ProcessInfo.processInfo.systemUptime)
             return
         }
-        performPlayerCommand(command)
+        performPlayerCommand(command) { [weak self] applied in
+            guard let self, applied, self.player == .netEase, command == .previous || command == .next else { return }
+            self.lastNetEaseTrackCommand = ProcessInfo.processInfo.systemUptime
+            self.lastStateRead = -.infinity
+        }
     }
 
     private func performPlayerCommand(_ command: LyricsPlayerCommand, completion: ((Bool) -> Void)? = nil) {
+        if preferredPlayer != nil && currentID == nil { completion?(false); return }
         if player == .music {
             playerCommands.async { [weak self] in
                 let success = LyricsSendMusicCommand(command)
@@ -1296,6 +1708,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         musicOptionsArrow = nil
         playbackStrip = nil
         adjustment = nil
+        timeline = nil
         calibrationMarker = nil
         controls = nil
         panel = nil
@@ -1342,31 +1755,32 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
     private func refreshMusic(manual: NSMenuItem? = nil) {
         let force = manual != nil
         guard usesMusic, !readingMusic || force else {
-            if let manual { finishStatusRefresh(manual, mode: nil) }
+            if let manual { finishStatusRefresh(manual, source: .music, mode: nil) }
             return
         }
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty else {
             music = nil
             musicEmbeddedLyrics = ""
-            if let manual { finishStatusRefresh(manual, mode: nil) }
+            if let manual { finishStatusRefresh(manual, source: .music, mode: nil) }
             return
         }
-        let priorID = music?.id
+        let priorID = force ? nil : music?.id
         let request = playModeRequest
         let favoriteRevision = favoriteRequest
         lastMusicRead = ProcessInfo.processInfo.systemUptime
         if !force { readingMusic = true }
         playerCommands.async { [weak self] in
-            let snapshot = LyricsMusicPermission(false) == noErr
-                ? LyricsReadMusicState(priorID).flatMap(MusicSnapshot.init) : nil
+            let permission = LyricsMusicPermission(false)
+            let snapshot = permission == noErr ? LyricsReadMusicState(priorID).flatMap(MusicSnapshot.init) : nil
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if let manual {
-                    self.finishStatusRefresh(manual, mode: self.usesMusic ? snapshot?.mode : nil)
+                    self.finishStatusRefresh(manual, source: .music, mode: self.usesMusic ? snapshot?.mode : nil)
                 } else {
                     self.readingMusic = false
                 }
                 guard self.usesMusic else { return }
+                self.musicPermissionStatus = permission
                 let previous = self.visiblePlayMode
                 let previousFavorite = self.requestedFavorite ?? self.liked
                 self.music = snapshot
@@ -1401,9 +1815,15 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         favoriteConfirmationDeadline = nil
         favoriteRequest += 1
         request?.cancel()
+        request = nil
+        lyricsRequestRevision += 1
         currentID = id
         songLyrics = SongLyrics()
+        lyricsFailure = nil
+        offsetTenths = id.flatMap { UserDefaults.standard.dictionary(forKey: preferenceKey)?[$0] as? Int } ?? 0
+        localLyrics = id.flatMap { try? readLocalLyrics(localLyricsURL(for: $0)).1 }
         lyricsAttempted = false
+        if timeline != nil { closeTimeline() }
     }
 
     private func playbackPosition(at now: Double) -> Double {
@@ -1420,13 +1840,25 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
 
     private func updatePlayback(at now: Double) {
         lastPlaybackUpdate = now
-        let netEaseRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.163music").isEmpty
+        netEaseRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.163music").isEmpty
+        musicRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
         if !netEaseRunning { netEaseMenuPlaying = nil }
         let active = netEaseRunning && (netEaseMenuPlaying ?? LyricsAudioIsPlaying())
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if let music,
-           (music.playing && (!active || front == "com.apple.Music" || (player == .music && front != "com.netease.163music"))) ||
-            (!active && (front == "com.apple.Music" || player == .music || !netEaseRunning)) {
+        if preferredPlayer == .music && (music == nil || !musicRunning || !usesMusic) {
+            if player != .music { resetModeForSourceChange() }
+            player = .music
+            menuPlaying = false
+            liked = false
+            setPlaybackRunning(false, at: now)
+            selectTrack(nil)
+            updatePlayerGlyphs()
+            return
+        }
+        if let music, musicRunning, preferredPlayer == .music ||
+            (preferredPlayer == nil &&
+             ((music.playing && (!active || front == "com.apple.Music" || (player == .music && front != "com.netease.163music"))) ||
+              (!active && (front == "com.apple.Music" || player == .music || !netEaseRunning)))) {
             let previousMode = visiblePlayMode
             let samePlayer = player == .music
             let trackID = "music:\(music.id)"
@@ -1436,9 +1868,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             let newFavorite = music.liked ?? (isSameSong ? liked : false)
             let changed = !samePlayer || playbackChanged || liked != newFavorite || selectedPlayMode != music.mode || !isSameSong
             if player != .music {
-                playModeRequest += 1
-                requestedPlayMode = nil
-                playModeConfirmationDeadline = nil
+                resetModeForSourceChange()
             }
             player = .music
             anchor = music.position
@@ -1458,7 +1888,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             selectTrack(trackID, flash: samePlayer)
             if !lyricsAttempted {
                 lyricsAttempted = true
-                songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics))
+                songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics), source: "本地歌词")
                 if songLyrics.ordinary.isEmpty && usesOnlineLyrics { loadMusicLyrics(music) }
             }
             if changed || previousMode != visiblePlayMode || previousFavorite != (requestedFavorite ?? liked) {
@@ -1485,10 +1915,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
             player = .netEase
             menuPlaying = netEaseMenuPlaying
             liked = false
-            selectedPlayMode = nil
-            playModeRequest += 1
-            requestedPlayMode = nil
-            playModeConfirmationDeadline = nil
+            resetModeForSourceChange()
             lastModeRead = -Double.infinity
             lastMenuRead = -Double.infinity
         }
@@ -1506,6 +1933,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         if !lyricsAttempted, let id = currentID { loadLyrics(id) }
     }
 
+    private func resetModeForSourceChange() {
+        selectedPlayMode = nil
+        playModeRequest += 1
+        requestedPlayMode = nil
+        playModeConfirmationDeadline = nil
+    }
+
     private func syncPlayerControls() {
         let now = ProcessInfo.processInfo.systemUptime
         if usesMusic && now - lastMusicRead >= (player == .music ? 0.17 : 0.65) { refreshMusic() }
@@ -1521,7 +1955,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if !demo && now - lastPlaybackUpdate >= 0.8 {
+        let checkingTrackChange = player == .netEase && now - lastNetEaseTrackCommand < 1.4
+        if !demo && now - lastPlaybackUpdate >= (checkingTrackChange ? 0.2 : 0.8) {
+            if checkingTrackChange { lastStateRead = -.infinity }
             updatePlayback(at: now)
         }
         renderLyrics(at: now)
@@ -1529,25 +1965,36 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
 
     private func renderLyrics(at now: Double) {
         if netEaseIsFrontmost && calibrationOffset == nil && panel != nil { dismiss() }
-        let position = playbackPosition(at: now)
-        let lyrics = songLyrics.lines(karaoke: usesKaraoke)
+        let playback = playbackPosition(at: now)
+        if preview && playback >= 30 {
+            anchor = 30
+            anchorTime = now
+            playing = false
+            updatePlayerGlyphs()
+        }
+        if let timeline { timeline.follow(playback); return }
+        let position = lyricPosition(playback, offsetTenths: offsetTenths)
+        let lyrics = activeLyrics
         let index = lyrics.lastIndex(where: { $0.time <= position })
         let line = index.map { lyrics[$0] }
         let nextTime = index.flatMap { $0 + 1 < lyrics.count ? lyrics[$0 + 1].time : nil }
+        let nextSungTime = lyrics.first(where: { $0.time > position && !$0.text.isEmpty })?.time
+        let dots = usesKaraoke && showsCue ? cueDots(at: position, after: line, next: nextSungTime) : nil
         let text: String
         if let line { text = line.text.isEmpty ? "♪" : line.text }
-        else if player == .music, let music { text = music.title }
-        else if currentID == nil { text = playing ? "等待网易云音乐播放信息…" : "音乐未在播放" }
-        else if playing && lyrics.isEmpty { text = "等待同步歌词…" }
+        else if player == .music, let music, currentID != nil { text = music.title }
+        else if currentID == nil { text = preferredPlayer == nil ? "音乐未在播放" : "\(targetPlayer.rawValue) 等待播放" }
+        else if request != nil { text = "等待同步歌词…" }
+        else if lyrics.isEmpty { text = "未找到同步歌词" }
         else { text = "♪" }
-        if (!lyrics.isEmpty || (player == .music && playing)) && panel == nil && controlStripState == nil &&
+        if !preview && (!lyrics.isEmpty || (player == .music && playing)) && panel == nil && controlStripState == nil &&
             !hidden && touchBarAvailable && !netEaseIsFrontmost {
             openPanel()
         }
-        if controlStripState == nil && panel != nil && adjustment == nil && calibrationOffset == nil {
+        if controlStripState == nil && (preview || panel != nil) && adjustment == nil && calibrationOffset == nil {
             let visibleLine = line.flatMap { $0.text.isEmpty ? nil : $0 }
             display.update(text, lyric: visibleLine, nextLine: nextTime, karaoke: usesKaraoke,
-                           position: position, moving: playing && visibleLine != nil)
+                           position: position, moving: playing && visibleLine != nil && dots == nil, dots: dots)
         }
     }
 
@@ -1564,7 +2011,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         fetchLyrics(query, id: id) { json in
             let precise = (json["yrc"] as? [String: Any]).flatMap { $0["lyric"] as? String }.map(parseYRC) ?? []
             let ordinary = (json["lrc"] as? [String: Any]).flatMap { $0["lyric"] as? String }.map(parseLRC) ?? []
-            return SongLyrics(ordinary: ordinary, wordTimed: precise)
+            return SongLyrics(ordinary: ordinary, wordTimed: precise, source: "同步歌词")
         }
     }
 
@@ -1584,26 +2031,42 @@ final class LyricsApp: NSObject, NSApplicationDelegate {
         ]
         guard let url = components.url else { return }
         var query = URLRequest(url: url, timeoutInterval: 8)
-        query.setValue("FreeKey Verse/0.3.3 (macOS lyrics utility)", forHTTPHeaderField: "User-Agent")
+        query.setValue("FreeKey Verse/0.4.0 (macOS lyrics utility)", forHTTPHeaderField: "User-Agent")
         fetchLyrics(query, id: id) { json in
-            SongLyrics(ordinary: (json["syncedLyrics"] as? String).map(parseLRC) ?? [])
+            SongLyrics(ordinary: (json["syncedLyrics"] as? String).map(parseLRC) ?? [], source: "LRCLIB 同步歌词")
         }
     }
 
     private func fetchLyrics(_ query: URLRequest, id: String, parse: @escaping ([String: Any]) -> SongLyrics) {
+        lyricsRequestRevision += 1
+        let revision = lyricsRequestRevision
+        lyricsFailure = nil
         let session = URLSession(configuration: .ephemeral)
-        request = session.dataTask(with: query) { [weak self] data, response, _ in
+        request = session.dataTask(with: query) { [weak self] data, response, error in
             defer { session.finishTasksAndInvalidate() }
-            guard let data, data.count <= 1_048_576, (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-            let parsed = parse(json)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            let parsed: SongLyrics?
+            if let data, data.count <= 1_048_576, status == 200,
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                parsed = parse(json)
+            } else {
+                parsed = nil
+            }
+            let failure = error != nil ? "歌词服务连接失败 · 可点刷新状态"
+                : status == 404 ? "已连接 · 未匹配到同步歌词"
+                : "歌词服务返回异常 · 可点刷新状态"
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                guard !id.hasPrefix("music:") || self.usesOnlineLyrics else { return }
-                if self.cache.count >= 32 { self.cache.removeAll() }
-                if !parsed.ordinary.isEmpty || !parsed.wordTimed.isEmpty { self.cache[id] = parsed }
-                if self.currentID == id { self.songLyrics = parsed }
-                NSLog("Lyrics parsed: %d line-timed and %d word-timed rows", parsed.ordinary.count, parsed.wordTimed.count)
+                guard self.currentID == id, self.lyricsRequestRevision == revision else { return }
+                self.request = nil
+                if let parsed, parsed.lines(karaoke: true).contains(where: { !$0.text.isEmpty }) {
+                    if self.cache.count >= 32 { self.cache.removeAll() }
+                    self.cache[id] = parsed
+                    self.songLyrics = parsed
+                } else {
+                    self.lyricsFailure = parsed == nil ? failure : "已连接 · 未匹配到同步歌词"
+                }
+                self.renderLyrics(at: ProcessInfo.processInfo.systemUptime)
             }
         }
         request?.resume()
@@ -1633,6 +2096,14 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-ico
     precondition(timed[0].highlight(at: 2.1, until: nil).index == 2)
     precondition(timed[0].highlight(at: 3.1, until: nil).index == 4)
     precondition(abs(fixture[0].highlight(at: 2.525, until: fixture[1].time).fraction - 1) < 0.001)
+    precondition(abs(lyricPosition(1, offsetTenths: 1) - 1.1) < 0.001)
+    precondition(abs(lyricPosition(1, offsetTenths: -1) - 0.9) < 0.001)
+    precondition(cueDots(at: 0, after: nil, next: 5) == 1)
+    precondition(cueDots(at: 4.5, after: nil, next: 5) == 5)
+    precondition(cueDots(at: 5, after: nil, next: 5) == nil)
+    precondition(cueDots(at: 4, after: fixture[1], next: 5) == nil)
+    precondition(karaokeShift(litWidth: 300, visibleWidth: 400, overflow: 100) == 0)
+    precondition(karaokeShift(litWidth: 390, visibleWidth: 400, overflow: 100) == 42)
     let player = NetEaseState<Playback>(marker: "lastPlaying", maxEncodedLength: 1_024) { $0.id != nil }.read()
     print("LRC and YRC timing checks passed. NetEase cached state readable: \(player != nil). NetEase audio active: \(LyricsAudioIsPlaying()).")
 } else if CommandLine.arguments.contains("--check-controls") {

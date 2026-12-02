@@ -11,7 +11,7 @@ if [ -d "$root/NativeSymbols" ]; then
   /usr/bin/ditto "$root/NativeSymbols" "$app/Contents/Resources/NativeSymbols"
 fi
 /usr/bin/xcrun clang -fobjc-arc -Wall -Wextra -Werror -c "$root/Support.m" -o "$staging/Support.o"
-/usr/bin/xcrun swiftc -O -import-objc-header "$root/Support.h" "$root/main.swift" "$root/Brand.swift" "$staging/Support.o" \
+/usr/bin/xcrun swiftc -O -import-objc-header "$root/Support.h" "$root/main.swift" "$root/Brand.swift" "$root/VerseViews.swift" "$staging/Support.o" \
   -framework AppKit -framework CoreAudio -framework ApplicationServices -framework ScriptingBridge \
   -o "$app/Contents/MacOS/TouchBarLyrics"
 iconset="$staging/FreeKeyVerse.iconset"
@@ -35,8 +35,8 @@ with open(sys.argv[1], "wb") as output:
         "CFBundleIconFile": "FreeKeyVerse.icns",
         "CFBundleExecutable": "TouchBarLyrics",
         "CFBundlePackageType": "APPL",
-        "CFBundleVersion": "7",
-        "CFBundleShortVersionString": "0.3.4",
+        "CFBundleVersion": "8",
+        "CFBundleShortVersionString": "0.4.0",
         "LSApplicationCategoryType": "public.app-category.music",
         "NSAppleEventsUsageDescription": "FreeKey Verse 读取音乐 App 的当前歌曲和播放进度，并在你按下触控栏按钮时控制播放。",
         "LSUIElement": True,

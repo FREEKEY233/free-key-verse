@@ -32,6 +32,7 @@ void LyricsHideBar(NSTouchBar *bar) {
 @interface SBApplication (LyricsMusic)
 - (OSType)playerState;
 - (double)playerPosition;
+- (void)setPlayerPosition:(double)position;
 - (SBObject *)currentTrack;
 - (BOOL)shuffleEnabled;
 - (void)setShuffleEnabled:(BOOL)enabled;
@@ -140,18 +141,32 @@ BOOL LyricsSendMusicCommand(LyricsPlayerCommand command) {
     return music.lastError == nil;
 }
 
-BOOL LyricsSetMusicFavorite(BOOL favorited, NSString *trackID) {
-    SBApplication *music = runningMusic();
-    if (!music) return NO;
+static SBObject *matchingMusicTrack(SBApplication *music, NSString *trackID) {
+    if (!music) return nil;
     SBObject *track = [music.currentTrack get];
-    if (![track isKindOfClass:SBObject.class]) return NO;
+    if (![track isKindOfClass:SBObject.class]) return nil;
     NSString *identity = [NSString stringWithFormat:@"%@\n%@\n%@\n%.1f",
                           musicTrackText(track, 'pnam'), musicTrackText(track, 'pArt'),
                           musicTrackText(track, 'pAlb'), musicTrackNumber(track, 'pDur').doubleValue];
-    if (![identity isEqualToString:trackID]) return NO;
+    return [identity isEqualToString:trackID] ? track : nil;
+}
+
+BOOL LyricsSetMusicFavorite(BOOL favorited, NSString *trackID) {
+    SBObject *track = matchingMusicTrack(runningMusic(), trackID);
+    if (!track) return NO;
     SBObject *favorite = [track propertyWithCode:'pLov'];
     [favorite setTo:@(favorited)];
     return favorite.lastError == nil;
+}
+
+BOOL LyricsSeekMusic(double position, NSString *trackID) {
+    SBApplication *music = runningMusic();
+    SBObject *track = matchingMusicTrack(music, trackID);
+    if (!track || !isfinite(position)) return NO;
+    double duration = musicTrackNumber(track, 'pDur').doubleValue;
+    if (duration <= 0 || position < 0 || position > duration) return NO;
+    music.playerPosition = position;
+    return music.lastError == nil;
 }
 
 static void *touchBarFramework(void) {
