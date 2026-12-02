@@ -385,7 +385,7 @@ private final class LyricLine: NSButton {
                                  y: bounds.midY - diameter / 2, width: diameter, height: diameter)
                 let path = NSBezierPath(ovalIn: dot)
                 if index < dots {
-                    NSColor(srgbRed: 0.46, green: 0.91, blue: 1, alpha: 1).setFill()
+                    NSColor(white: 0.94, alpha: 1).setFill()
                     path.fill()
                 } else {
                     NSColor(white: 0.61, alpha: 1).setStroke()
