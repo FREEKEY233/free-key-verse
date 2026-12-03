@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 import QuartzCore
+import CoreText
 import ServiceManagement
 import CryptoKit
 import UniformTypeIdentifiers
@@ -164,10 +165,17 @@ final class NetEaseState<Value: Decodable> {
     }
 }
 
+struct WordTiming: Equatable {
+    let start: Double
+    let end: Double
+    let textEnd: Int
+}
+
 struct Lyric {
     let time: Double
     let text: String
     var sungEnd: Double?
+    var words: [WordTiming] = []
 
     func end(before nextLine: Double?) -> Double {
         if let sungEnd {
@@ -177,7 +185,7 @@ struct Lyric {
         return time + 4
     }
 
-    func highlight(at position: Double, until nextLine: Double?) -> Double {
+    func lineHighlight(at position: Double, until nextLine: Double?) -> Double {
         let duration = max(0.001, end(before: nextLine) - time)
         return min(1, max(0, (position - time) / duration))
     }
@@ -195,15 +203,18 @@ func parseYRC(_ source: String) -> [Lyric] {
         let tags = tag.matches(in: row, range: NSRange(location: start, length: line.length - start))
         var text = ""
         var sungEnd = time
+        var words: [WordTiming] = []
         for (index, field) in tags.enumerated() {
             let start = NSMaxRange(field.range)
             let end = index + 1 < tags.count ? tags[index + 1].range.location : line.length
             guard end > start, let onset = Double(line.substring(with: field.range(at: 1))),
                   let duration = Double(line.substring(with: field.range(at: 2))) else { continue }
             text += line.substring(with: NSRange(location: start, length: end - start))
-            sungEnd = max(sungEnd, onset + max(1, duration))
+            let wordEnd = onset + max(1, duration)
+            sungEnd = max(sungEnd, wordEnd)
+            words.append(WordTiming(start: onset / 1000, end: wordEnd / 1000, textEnd: text.utf16.count))
         }
-        return text.isEmpty ? nil : Lyric(time: time / 1000, text: text, sungEnd: sungEnd / 1000)
+        return text.isEmpty ? nil : Lyric(time: time / 1000, text: text, sungEnd: sungEnd / 1000, words: words)
     }.sorted { $0.time < $1.time }
 }
 
@@ -231,6 +242,52 @@ func parseLRC(_ source: String) -> [Lyric] {
 
 private func lyricPosition(_ position: Double, offsetTenths: Int) -> Double {
     position + Double(offsetTenths) / 10
+}
+
+private struct WordHighlight {
+    private struct Span {
+        let time: ClosedRange<Double>
+        let width: ClosedRange<CGFloat>
+    }
+    private let spans: [Span]
+
+    init?(words: [WordTiming], lineStart: Double, widthAtTextEnd: (Int) -> CGFloat) {
+        guard !words.isEmpty else { return nil }
+        var groups: [WordTiming] = []
+        for word in words {
+            if let previous = groups.last {
+                guard word.start >= previous.start else { return nil }
+                if word.start == previous.start {
+                    groups[groups.count - 1] = WordTiming(start: previous.start, end: max(previous.end, word.end),
+                                                          textEnd: word.textEnd)
+                    continue
+                }
+            }
+            groups.append(word)
+        }
+        var spans: [Span] = []
+        var width: CGFloat = 0
+        for (index, word) in groups.enumerated() {
+            let nextStart = index + 1 < groups.count ? groups[index + 1].start : .infinity
+            let start = max(lineStart, word.start)
+            let end = min(word.end, nextStart)
+            guard end > start else { return nil }
+            let nextWidth = widthAtTextEnd(word.textEnd)
+            guard nextWidth >= width else { return nil }
+            spans.append(Span(time: start...end, width: width...nextWidth))
+            width = nextWidth
+        }
+        self.spans = spans
+    }
+
+    func width(at position: Double) -> CGFloat {
+        guard let span = spans.first(where: { position < $0.time.upperBound }) else {
+            return spans.last?.width.upperBound ?? 0
+        }
+        let duration = span.time.upperBound - span.time.lowerBound
+        let fraction = CGFloat(max(0, position - span.time.lowerBound) / duration)
+        return span.width.lowerBound + (span.width.upperBound - span.width.lowerBound) * fraction
+    }
 }
 
 private struct PlaybackClock {
@@ -401,7 +458,9 @@ private final class PlaybackButton: NSButton {
 private final class LyricLine: NSButton {
     private var bright = NSAttributedString()
     private var dim = NSAttributedString()
+    private var textSize = NSSize.zero
     private var lyric: Lyric?
+    private var wordHighlight: WordHighlight?
     private var nextLine: Double?
     private var karaoke = false
     private var clock = PlaybackClock()
@@ -418,7 +477,8 @@ private final class LyricLine: NSButton {
         let position = lyricPosition(clock.position(at: ProcessInfo.processInfo.systemUptime), offsetTenths: offsetTenths)
         let spoken = cue.map { "距下一句约 \(6 - $0.dots(at: position)) 秒" } ?? text
         setAccessibilityLabel(spoken.isEmpty ? "显示播放进度" : "\(spoken)，显示播放进度")
-        if bright.string != text {
+        let textChanged = bright.string != text
+        if textChanged {
             bright = NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: 17, weight: .medium),
                 .foregroundColor: NSColor(white: 0.98, alpha: 1),
@@ -427,7 +487,19 @@ private final class LyricLine: NSButton {
             inactive.addAttribute(.foregroundColor, value: NSColor(white: 0.45, alpha: 1),
                                   range: NSRange(location: 0, length: inactive.length))
             dim = inactive
+            textSize = bright.size()
             changedAt = ProcessInfo.processInfo.systemUptime
+        }
+        if textChanged || self.lyric?.time != lyric?.time || self.lyric?.words != lyric?.words ||
+            self.karaoke != karaoke {
+            wordHighlight = nil
+            if karaoke, let lyric, !lyric.words.isEmpty {
+                let layout = CTLineCreateWithAttributedString(bright)
+                wordHighlight = WordHighlight(words: lyric.words, lineStart: lyric.time) { end in
+                    end == bright.length ? textSize.width
+                        : min(textSize.width, CTLineGetOffsetForStringIndex(layout, end, nil))
+                }
+            }
         }
         self.lyric = lyric
         self.nextLine = nextLine
@@ -435,9 +507,9 @@ private final class LyricLine: NSButton {
         self.clock = clock
         self.offsetTenths = offsetTenths
         drawingMoves = moving
-        let animate = moving && (cue != nil || (karaoke && lyric != nil) || bright.size().width > bounds.width - 16)
+        let animate = moving && (cue != nil || (karaoke && lyric != nil) || textSize.width > bounds.width - 16)
         if animate && animation == nil {
-            animation = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in
+            animation = Timer.scheduledTimer(withTimeInterval: 1 / 60, repeats: true) { [weak self] _ in
                 self?.needsDisplay = true
             }
         } else if !animate {
@@ -470,13 +542,14 @@ private final class LyricLine: NSButton {
             }
             return
         }
-        let size = bright.size()
+        let size = textSize
         let gap: CGFloat = 8
         let width = max(0, bounds.width - gap * 2)
         let overflow = max(0, size.width - width)
         var litWidth: CGFloat = size.width
         if karaoke, let lyric {
-            litWidth = size.width * CGFloat(lyric.highlight(at: playhead, until: nextLine))
+            litWidth = wordHighlight?.width(at: playhead)
+                ?? size.width * CGFloat(lyric.lineHighlight(at: playhead, until: nextLine))
         }
         let lineElapsed = lyric.map { playhead - $0.time } ?? (drawingMoves ? now - changedAt : 0)
         let shift = karaoke && lyric != nil
@@ -800,7 +873,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if demo {
             let ordinary = parseLRC("[00:00.00]晚风轻轻掠过窗边\n[00:06.00]一张旧车票藏在书里，晚风把路灯和远去的列车轻轻吹到了窗边\n[00:16.00]慢慢等它走远")
-            let precise = parseYRC("[0,6000](0,1000,0)晚风(1000,1200,0)轻轻(2200,1400,0)掠过(3600,2400,0)窗边")
+            let precise = parseYRC("[0,6000](0,650,0)晚风(700,500,0)轻轻(1800,800,0)掠过(2800,2800,0)窗边")
             songLyrics = SongLyrics(ordinary: ordinary, wordTimed: precise + ordinary.dropFirst())
             playbackClock.reset(to: 0, at: ProcessInfo.processInfo.systemUptime, running: true)
             selectedPlayMode = .repeatAll
@@ -1012,7 +1085,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         [00:19]
         [00:25]慢慢等它走远
         """)
-        let precise = parseYRC("[5000,4000](5000,900,0)晚风(5900,900,0)轻轻(6800,1100,0)掠过(7900,1100,0)窗边")
+        let precise = parseYRC("[5000,4000](5000,500,0)晚风(5600,400,0)轻轻(6500,700,0)掠过(7300,1700,0)窗边")
         model.songLyrics = SongLyrics(ordinary: ordinary, wordTimed: precise + ordinary.dropFirst())
         model.playbackClock.reset(to: 0, at: ProcessInfo.processInfo.systemUptime, running: true)
         model.selectedPlayMode = .repeatAll
@@ -2147,12 +2220,17 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-ico
     let timed = parseYRC("[1000,2100](1000,1000,0)晚风(2200,900,0)吹过")
     precondition(timed.count == 1 && timed[0].text == "晚风吹过")
     precondition(abs(timed[0].end(before: nil) - 3.1) < 0.001)
-    for step in 1...3 {
-        let fraction = Double(step) / 4
-        precondition(abs(timed[0].highlight(at: 1 + 2.1 * fraction, until: nil) - fraction) < 0.001)
-    }
-    precondition(timed[0].highlight(at: 3.1, until: 2.8) == 1)
-    precondition(abs(fixture[0].highlight(at: 2.525, until: fixture[1].time) - 0.5) < 0.001)
+    precondition(timed[0].words.map(\.textEnd) == [2, 4])
+    let wordSweep = WordHighlight(words: timed[0].words, lineStart: timed[0].time) { $0 == 2 ? 40 : 60 }!
+    precondition(wordSweep.width(at: 0.9) == 0 && wordSweep.width(at: 1.5) == 20)
+    precondition(wordSweep.width(at: 2.0) == 40 && wordSweep.width(at: 2.1) == 40 && wordSweep.width(at: 2.2) == 40)
+    precondition(abs(wordSweep.width(at: 2.65) - 50) < 0.001 && wordSweep.width(at: 3.1) == 60)
+    let overlapping = parseYRC("[0,3000](0,2500,0)a(2000,1000,0)👋(2000,500,0)b")[0]
+    precondition(overlapping.words.map(\.textEnd) == [1, 3, 4])
+    let overlapSweep = WordHighlight(words: overlapping.words, lineStart: overlapping.time) { CGFloat($0 * 10) }!
+    precondition(overlapSweep.width(at: 1) == 5 && overlapSweep.width(at: 2) == 10)
+    precondition(overlapSweep.width(at: 2.5) == 25 && overlapSweep.width(at: 3) == 40)
+    precondition(abs(fixture[0].lineHighlight(at: 2.525, until: fixture[1].time) - 0.5) < 0.001)
     precondition(fixture[0].end(before: 12) == fixture[0].time + 4)
     precondition(abs(lyricPosition(1, offsetTenths: 1) - 1.1) < 0.001)
     precondition(abs(lyricPosition(1, offsetTenths: -1) - 0.9) < 0.001)
