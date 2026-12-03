@@ -193,11 +193,13 @@ BOOL LyricsExpandControlStrip(void) {
     void (*post)(NSEventType, CGPoint) = dlsym(library, "DFRFoundationPostEventWithMouseActivity");
     if (!isVisible || !rectForPlacement || !post || !isVisible(1) || isVisible(4)) return NO;
 
-    // The first button is the native expand arrow in this Mac's compact strip.
-    // If the system reports a different placement, leave its controls alone.
-    CGRect rect = rectForPlacement(1);
-    if (!CGRectEqualToRect(rect, CGRectMake(756, 0, 248, 30))) return NO;
-    CGPoint arrow = CGPointMake(CGRectGetMinX(rect) + 23, CGRectGetMidY(rect));
+    // A customized compact strip can be wider. Its expand button stays at the leading edge.
+    CGRect compact = rectForPlacement(1);
+    CGRect full = rectForPlacement(4);
+    if (CGRectIsEmpty(compact) || CGRectIsEmpty(full) || !CGRectContainsRect(full, compact) ||
+        CGRectGetMaxX(compact) != CGRectGetMaxX(full) || CGRectGetHeight(compact) != CGRectGetHeight(full) ||
+        CGRectGetWidth(compact) < 46 || CGRectGetWidth(compact) >= CGRectGetWidth(full)) return NO;
+    CGPoint arrow = CGPointMake(CGRectGetMinX(compact) + 23, CGRectGetMidY(compact));
     post(NSEventTypeLeftMouseDown, arrow);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         post(NSEventTypeLeftMouseUp, arrow);
