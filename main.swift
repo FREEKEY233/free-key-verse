@@ -299,6 +299,8 @@ private struct PlaybackClock {
     private var rateCorrection = 0.0
     private var latestSampleTime = -Double.infinity
     private var possibleSeek: (position: Double, time: Double, running: Bool)?
+    private var lastCacheSample: (position: Double, time: Double, running: Bool)?
+    private var lastCacheJump = -Double.infinity
     private(set) var isRunning = false
 
     func position(at now: Double) -> Double {
@@ -314,6 +316,8 @@ private struct PlaybackClock {
         rateCorrection = 0
         latestSampleTime = -.infinity
         possibleSeek = nil
+        lastCacheSample = nil
+        lastCacheJump = -.infinity
     }
 
     mutating func setRunning(_ running: Bool, at now: Double) {
@@ -326,18 +330,30 @@ private struct PlaybackClock {
     }
 
     mutating func synchronize(_ position: Double, sampledAt: Double, running: Bool, at now: Double,
-                             immediately: Bool = false) {
+                             immediately: Bool = false, fromCache: Bool = false) {
         guard immediately || sampledAt > latestSampleTime else { return }
         let reported = position + (running ? max(0, now - sampledAt) : 0)
         let current = self.position(at: now)
         let error = reported - current
-        if immediately {
+        let pausedSeek = !running && !isRunning && abs(error) >= 1
+        var cacheJump = false
+        if fromCache, let previous = lastCacheSample, now - lastCacheJump >= 1.2 {
+            // NetEase records whole seconds, so only trust a first sample when its
+            // displacement is clearly outside the range of ordinary playback.
+            let elapsed = previous.running || running ? sampledAt - previous.time : 0
+            let change = position - previous.position
+            cacheJump = pausedSeek || (abs(error) >= 3 && (change <= -3 || change >= elapsed + 2.5))
+        }
+        if immediately || cacheJump {
             reset(to: reported, at: now, running: running)
-        } else if abs(error) >= seekThreshold {
-            // Confirm a large jump using another independent read. A lone cache write can be stale.
+            if cacheJump { lastCacheJump = now }
+        } else if abs(error) >= seekThreshold || pausedSeek {
+            // Confirm ambiguous jumps. After a fast cache jump, a trailing write
+            // needs a second independent sample before it can move the playhead back.
             setRunning(running, at: now)
+            let tolerance = fromCache && running ? 1.15 : 0.4
             if let seek = possibleSeek, seek.running == running,
-               abs(reported - (seek.position + (running ? now - seek.time : 0))) < 0.4 {
+               abs(reported - (seek.position + (running ? now - seek.time : 0))) < tolerance {
                 reset(to: reported, at: now, running: running)
             } else {
                 possibleSeek = (reported, now, running)
@@ -353,6 +369,7 @@ private struct PlaybackClock {
             }
         }
         latestSampleTime = sampledAt
+        if fromCache { lastCacheSample = (position, sampledAt, running) }
     }
 }
 
@@ -385,9 +402,10 @@ private func karaokeShift(litWidth: CGFloat, visibleWidth: CGFloat, overflow: CG
     return min(overflow, max(0, litWidth - (visibleWidth - lookahead)))
 }
 
-private func resolvedSymbol(_ symbol: String, color: NSColor, pointSize: CGFloat) -> NSImage? {
+private func resolvedSymbol(_ symbol: String, color: NSColor, pointSize: CGFloat,
+                            weight: NSFont.Weight = .semibold) -> NSImage? {
     guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-        .withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold)) else { return nil }
+        .withSymbolConfiguration(.init(pointSize: pointSize, weight: weight)) else { return nil }
     return NSImage(size: image.size, flipped: false) { rect in
         image.draw(in: rect)
         color.setFill()
@@ -396,13 +414,106 @@ private func resolvedSymbol(_ symbol: String, color: NSColor, pointSize: CGFloat
     }
 }
 
+private func speakerWaves(for volume: Float) -> Int {
+    switch volume {
+    case ...0: 0
+    case ...0.33: 1
+    case ...0.66: 2
+    default: 3
+    }
+}
+
+private func volumeGlyph(waves: Int, muted: Bool) -> NSImage? {
+    let name = waves == 0 ? "speaker.fill" : "speaker.wave.\(waves).fill"
+    let color = muted ? NSColor(white: 0.56, alpha: 1) : .white
+    guard let speaker = resolvedSymbol(name, color: color, pointSize: 17, weight: .medium) else { return nil }
+    return NSImage(size: NSSize(width: 31, height: 22), flipped: false) { rect in
+        guard let context = NSGraphicsContext.current?.cgContext else { return false }
+        context.saveGState()
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+
+        let glyphFrame = NSRect(x: rect.minX + 1, y: rect.midY - speaker.size.height / 2,
+                                width: speaker.size.width, height: speaker.size.height)
+        speaker.draw(in: glyphFrame)
+        if muted {
+            let slash = CGMutablePath()
+            slash.move(to: CGPoint(x: rect.minX + 5, y: rect.midY + 7))
+            slash.addLine(to: CGPoint(x: rect.minX + 19, y: rect.midY - 7))
+            context.setLineCap(.round)
+            context.setBlendMode(.clear)
+            context.setLineWidth(3.3)
+            context.addPath(slash)
+            context.strokePath()
+            context.setBlendMode(.normal)
+            context.setStrokeColor(NSColor(white: 0.85, alpha: 1).cgColor)
+            context.setLineWidth(1.4)
+            context.addPath(slash)
+            context.strokePath()
+        }
+
+        context.endTransparencyLayer()
+        context.restoreGState()
+        return true
+    }
+}
+
 private final class ControlTransitionView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct PlaybackButtonState {
+    private(set) var showsPause: Bool?
+    private var trackChangeUntil = -Double.infinity
+    private var firstChangedSample: Double?
+    private var directPressUntil = -Double.infinity
+
+    mutating func beginTrackChange(at now: Double, awaitingTrack: Bool = false) {
+        trackChangeUntil = now + (awaitingTrack ? 1.2 : 0.85)
+        firstChangedSample = nil
+        directPressUntil = -.infinity
+    }
+
+    mutating func pressPlayback(at now: Double) {
+        trackChangeUntil = -.infinity
+        firstChangedSample = nil
+        directPressUntil = now + 0.9
+    }
+
+    // Returns true only for a settled playback action reported by the player.
+    mutating func observe(running: Bool, at now: Double) -> Bool {
+        guard now >= trackChangeUntil else { return false }
+        if trackChangeUntil.isFinite {
+            trackChangeUntil = -.infinity
+            showsPause = running
+            return false
+        }
+        guard let showsPause else {
+            self.showsPause = running
+            return false
+        }
+        guard showsPause != running else {
+            firstChangedSample = nil
+            return false
+        }
+        if now >= directPressUntil {
+            let since = firstChangedSample ?? now
+            firstChangedSample = since
+            // The player's transport state can change before its new track is readable.
+            let settleTime = running ? 0.30 : 0.65
+            if now - since < settleTime { return false }
+        }
+        firstChangedSample = nil
+        self.showsPause = running
+        return now >= directPressUntil
+    }
 }
 
 private final class PlaybackButton: NSButton {
     private let glyph = NSImageView()
     private var lastTouch = -Double.infinity
+    private var showsPause: Bool?
+    private(set) var showsMuted: Bool?
+    private var shownWaves: Int?
     private static let restingBackground = NSColor(white: 0.21, alpha: 1)
 
     convenience init(symbol: String, label: String, frame: NSRect, target: AnyObject, action: Selector) {
@@ -420,6 +531,17 @@ private final class PlaybackButton: NSButton {
     }
 
     func setGlyph(_ symbol: String, label: String, color: NSColor = .white) {
+        // Match the apparent height of the native controls around these glyphs.
+        let pointSize: CGFloat = switch symbol {
+        case "play.fill": 19
+        case "heart", "heart.fill": 16.5
+        case "repeat", "repeat.1", "shuffle": 16.5
+        default: 18
+        }
+        setGlyphImage(resolvedSymbol(symbol, color: color, pointSize: pointSize), label: label)
+    }
+
+    private func setGlyphImage(_ image: NSImage?, label: String) {
         setAccessibilityLabel(label)
         if glyph.superview == nil {
             glyph.frame = bounds
@@ -428,14 +550,22 @@ private final class PlaybackButton: NSButton {
             glyph.setAccessibilityElement(false)
             addSubview(glyph)
         }
-        // Match the apparent height of the native controls around these glyphs.
-        let pointSize: CGFloat = switch symbol {
-        case "play.fill": 19
-        case "heart", "heart.fill": 16.5
-        case "repeat", "repeat.1", "shuffle": 16.5
-        default: 18
-        }
-        glyph.image = resolvedSymbol(symbol, color: color, pointSize: pointSize)
+        glyph.image = image
+    }
+
+    func showPlaybackControl(pauses: Bool) {
+        guard showsPause != pauses else { return }
+        showsPause = pauses
+        setGlyph(pauses ? "pause.fill" : "play.fill", label: pauses ? "暂停" : "播放")
+    }
+
+    func showMuteState(_ muted: Bool, volume: Float) {
+        let waves = speakerWaves(for: volume)
+        guard showsMuted != muted || shownWaves != waves else { return }
+        showsMuted = muted
+        shownWaves = waves
+        let label = muted ? "已静音，点按取消静音" : "声音开启，点按静音"
+        setGlyphImage(volumeGlyph(waves: waves, muted: muted), label: label)
     }
 
     func acknowledgePress() {
@@ -601,9 +731,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ["playOrder", "playCycle", "playOneCycle", "playRandom", "playAi", "playFm"].contains($0.playingMode)
     }
     private let display = LyricLine()
-    private var previousButton: PlaybackButton?
     private var playButton: PlaybackButton?
-    private var nextButton: PlaybackButton?
+    private var muteButton: PlaybackButton?
+    private var lastAudibleVolume: Float?
     private var likeButton: PlaybackButton?
     private var modeButton: PlaybackButton?
     private var musicOptions: NSView?
@@ -708,7 +838,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var requestedFavorite: Bool?
     private var favoriteRequest = 0
     private var favoriteConfirmationDeadline: TimeInterval?
-    private var lastTrackPress = -Double.infinity
+    private var playbackButtonState = PlaybackButtonState()
     private var selectedPlayMode: PlayMode?
     private var requestedPlayMode: PlayMode?
     private var playModeRequest = 0
@@ -1105,6 +1235,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let precise = parseYRC("[5000,4000](5000,500,0)晚风(5600,400,0)轻轻(6500,700,0)掠过(7300,1700,0)窗边")
         model.songLyrics = SongLyrics(ordinary: ordinary, wordTimed: precise + ordinary.dropFirst())
         model.playbackClock.reset(to: 0, at: ProcessInfo.processInfo.systemUptime, running: true)
+        model.playbackButtonState = PlaybackButtonState()
         model.selectedPlayMode = .repeatAll
         model.timeline = nil
         model.adjustment = nil
@@ -1451,9 +1582,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateControls() {
         guard let row = controls else { return }
         row.subviews = []
-        previousButton = nil
         playButton = nil
-        nextButton = nil
+        muteButton = nil
         likeButton = nil
         modeButton = nil
         playbackStrip = nil
@@ -1490,9 +1620,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          frame: CGRect(x: x, y: 0, width: width, height: 30),
                                          target: self, action: action)
             leftStrip.addSubview(control)
-            if action == #selector(previousTrack(_:)) { previousButton = control }
             if action == #selector(togglePlayback(_:)) { playButton = control }
-            if action == #selector(nextTrack(_:)) { nextButton = control }
         }
         let optionsArrow = button("chevron.right", label: "展开音乐选项",
                                   frame: CGRect(x: 216, y: 0, width: 16, height: 30),
@@ -1526,13 +1654,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateMusicOptions()
 
         let strip = controlStrip(at: rowWidth - stripWidth, separators: [16, 88, 160], in: row)
-        var muted = ObjCBool(false)
-        let hasMuteControl = LyricsReadMute(&muted)
         let system: [(String, String, String, CGFloat, Selector, Bool)] = [
             ("Brightness", "sun.max", "内建屏亮度", 18, #selector(showBrightness), LyricsReadBrightness() >= 0),
             ("Volume", "speaker.fill", "系统音量", 90, #selector(showVolume), LyricsReadVolume() >= 0),
-            ("Mute", "speaker.slash.fill", muted.boolValue ? "取消静音" : "静音", 162,
-             #selector(toggleMute), hasMuteControl),
         ]
         for (symbol, fallback, title, x, action, enabled) in system {
             let control = button(fallback, label: title,
@@ -1541,6 +1665,12 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             control.isEnabled = enabled || demo
             strip.addSubview(control)
         }
+        let mute = PlaybackButton(symbol: "speaker.wave.2.fill", label: "声音开启，点按静音",
+                                   frame: CGRect(x: 162, y: 0, width: 70, height: 30),
+                                   target: self, action: #selector(toggleMute(_:)))
+        strip.addSubview(mute)
+        muteButton = mute
+        refreshMuteButton()
         let right = button("chevron.left", label: "展开常用控制",
                            frame: CGRect(x: 0, y: 0, width: stripArrowWidth, height: 30),
                            action: #selector(showExpandedControls(_:)))
@@ -1557,8 +1687,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         close.frame = CGRect(x: 0, y: 0, width: 64, height: 30)
         row.addSubview(close)
 
-        var muted = ObjCBool(false)
-        let canMute = LyricsReadMute(&muted)
         let canChangeBrightness = LyricsReadBrightness() >= 0
         let canChangeVolume = LyricsReadVolume() >= 0
         let canChangeBacklight = LyricsReadKeyboardBrightness() >= 0
@@ -1572,8 +1700,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("backward.fill", "上一首", #selector(previousTrack(_:)), true),
             ("play.fill", "播放", #selector(togglePlayback(_:)), true),
             ("forward.fill", "下一首", #selector(nextTrack(_:)), true),
-            (muted.boolValue ? "speaker.fill" : "speaker.slash.fill",
-             muted.boolValue ? "取消静音" : "静音", #selector(toggleMute), canMute),
+            ("speaker.wave.2.fill", "声音开启，点按静音", #selector(toggleMute(_:)), true),
             ("speaker.wave.1.fill", "降低音量", #selector(lowerVolume), canChangeVolume),
             ("speaker.wave.3.fill", "提高音量", #selector(raiseVolume), canChangeVolume),
         ]
@@ -1591,11 +1718,11 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          target: self, action: action)
             control.isEnabled = enabled || preview
             row.addSubview(control)
-            if action == #selector(previousTrack(_:)) { previousButton = control }
             if action == #selector(togglePlayback(_:)) { playButton = control }
-            if action == #selector(nextTrack(_:)) { nextButton = control }
+            if action == #selector(toggleMute(_:)) { muteButton = control }
             x += width + gap
         }
+        refreshMuteButton()
         updatePlayerGlyphs()
     }
 
@@ -1691,6 +1818,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !demo else { return }
         let level = LyricsReadVolume()
         if level >= 0 { _ = LyricsSetVolume(min(1, max(0, level + delta))) }
+        refreshMuteButton()
     }
 
     @objc private func openTimeline() {
@@ -1880,10 +2008,34 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !applied { updateControls() }
     }
 
-    @objc private func toggleMute() {
-        guard !demo else { return }
+    private func refreshMuteButton() {
+        guard let muteButton else { return }
+        if demo {
+            muteButton.showMuteState(muteButton.showsMuted == true, volume: 0.5)
+            return
+        }
         var muted = ObjCBool(false)
-        if LyricsReadMute(&muted) && LyricsSetMute(!muted.boolValue) { updateControls() }
+        muteButton.isEnabled = LyricsReadMute(&muted)
+        guard muteButton.isEnabled else { return }
+        let volume = LyricsReadVolume()
+        if !muted.boolValue, volume >= 0 { lastAudibleVolume = volume }
+        let displayedVolume = muted.boolValue ? lastAudibleVolume ?? volume : volume
+        muteButton.showMuteState(muted.boolValue, volume: max(0, displayedVolume))
+    }
+
+    @objc private func toggleMute(_ sender: PlaybackButton) {
+        sender.acknowledgePress()
+        if demo {
+            sender.showMuteState(sender.showsMuted != true, volume: 0.5)
+        } else {
+            var muted = ObjCBool(false)
+            if LyricsReadMute(&muted) {
+                let volume = LyricsReadVolume()
+                if !muted.boolValue, volume >= 0 { lastAudibleVolume = volume }
+                _ = LyricsSetMute(!muted.boolValue)
+            }
+            refreshMuteButton()
+        }
     }
 
     @objc private func previousTrack(_ sender: PlaybackButton) { sendPlayerCommand(.previous, from: sender) }
@@ -2021,9 +2173,15 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func refreshPlaybackGlyph(at now: Double) {
+        let running = menuPlaying ?? playing
+        let flash = playbackButtonState.observe(running: running, at: now)
+        playButton?.showPlaybackControl(pauses: playbackButtonState.showsPause ?? running)
+        if flash { playButton?.acknowledgeStateChange() }
+    }
+
     private func updatePlayerGlyphs() {
-        let canPause = menuPlaying ?? playing
-        playButton?.setGlyph(canPause ? "pause.fill" : "play.fill", label: canPause ? "暂停" : "播放")
+        refreshPlaybackGlyph(at: ProcessInfo.processInfo.systemUptime)
         let favorite = player == .music || demo ? requestedFavorite ?? liked : netEaseFavorite
         if favorite == true {
             let label = player == .music ? "取消喜爱" : "取消喜欢"
@@ -2057,8 +2215,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let playbackChanged = self.netEaseMenuPlaying.map { $0 != self.playing } ?? false
                 if playbackChanged, let playing = self.netEaseMenuPlaying {
                     let now = ProcessInfo.processInfo.systemUptime
+                    // Look for a changed track before a brief stop becomes visible on the button.
+                    self.lastPlaybackUpdate = -.infinity
+                    self.lastStateRead = -.infinity
                     self.setPlaybackRunning(playing, at: now)
-                    self.playButton?.acknowledgeStateChange()
                     self.renderLyrics(at: now)
                 } else if self.menuPlaying != wasPlaying || self.netEaseFavorite != wasLiked {
                     self.updatePlayerGlyphs()
@@ -2071,8 +2231,11 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func sendPlayerCommand(_ command: LyricsPlayerCommand, from sender: PlaybackButton) {
         sender.acknowledgePress()
-        if command == .previous || command == .next {
-            lastTrackPress = ProcessInfo.processInfo.systemUptime
+        let now = ProcessInfo.processInfo.systemUptime
+        if command == .togglePlayback {
+            playbackButtonState.pressPlayback(at: now)
+        } else if !demo, command == .previous || command == .next {
+            playbackButtonState.beginTrackChange(at: now, awaitingTrack: true)
         }
         if demo {
             if command == .togglePlayback {
@@ -2125,9 +2288,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let panel { LyricsHideBar(panel) }
         display.removeFromSuperview()
         display.update("", moving: false)
-        previousButton = nil
         playButton = nil
-        nextButton = nil
+        muteButton = nil
         likeButton = nil
         modeButton = nil
         musicOptions = nil
@@ -2232,12 +2394,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func selectTrack(_ id: String?, flash: Bool = false) {
+    private func selectTrack(_ id: String?, samePlayer: Bool) {
         guard currentID != id else { return }
-        if flash && id != nil && currentID != nil &&
-            ProcessInfo.processInfo.systemUptime - lastTrackPress >= 1.3 {
-            previousButton?.acknowledgeStateChange()
-            nextButton?.acknowledgeStateChange()
+        if samePlayer && currentID != nil {
+            playbackButtonState.beginTrackChange(at: ProcessInfo.processInfo.systemUptime)
         }
         requestedFavorite = nil
         favoriteConfirmationDeadline = nil
@@ -2277,12 +2437,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let active = netEaseRunning && (netEaseMenuPlaying ?? LyricsAudioIsPlaying())
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if preferredPlayer == .music && (music == nil || !musicRunning || !usesMusic) {
-            if player != .music { resetModeForSourceChange() }
+            let samePlayer = player == .music
+            if !samePlayer { resetControlsForSourceChange() }
             player = .music
             menuPlaying = false
             liked = false
+            selectTrack(nil, samePlayer: samePlayer && musicRunning && usesMusic)
             setPlaybackRunning(false, at: now)
-            selectTrack(nil)
             updatePlayerGlyphs()
             return
         }
@@ -2298,8 +2459,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let previousFavorite = requestedFavorite ?? liked
             let newFavorite = music.liked ?? (isSameSong ? liked : false)
             let changed = !samePlayer || playbackChanged || liked != newFavorite || selectedPlayMode != music.mode || !isSameSong
-            if player != .music {
-                resetModeForSourceChange()
+            if !samePlayer {
+                resetControlsForSourceChange()
             }
             player = .music
             playbackClock.synchronize(music.position, sampledAt: music.sampledAt, running: music.playing,
@@ -2315,7 +2476,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 requestedPlayMode = nil
                 playModeConfirmationDeadline = nil
             }
-            selectTrack(trackID, flash: samePlayer)
+            selectTrack(trackID, samePlayer: samePlayer)
             if !lyricsAttempted {
                 lyricsAttempted = true
                 songLyrics = SongLyrics(ordinary: parseLRC(musicEmbeddedLyrics), source: "本地歌词")
@@ -2325,7 +2486,6 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 updatePlayerGlyphs()
             }
             if samePlayer && isSameSong {
-                if playbackChanged { playButton?.acknowledgeStateChange() }
                 if previousFavorite != (requestedFavorite ?? liked) { likeButton?.acknowledgeStateChange() }
                 if previousMode != nil && previousMode != visiblePlayMode { modeButton?.acknowledgeStateChange() }
             }
@@ -2333,7 +2493,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         var newNetEasePosition = false
         var netEaseSampleTime = now
-        if netEaseRunning && now - lastStateRead >= 0.8 {
+        if netEaseRunning && now - lastStateRead >= netEaseReadInterval(at: now) {
             lastStateRead = now
             if let (state, record) = reader.read(), record != encryptedState {
                 encryptedState = record
@@ -2347,26 +2507,27 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             player = .netEase
             menuPlaying = netEaseMenuPlaying
             liked = false
-            resetModeForSourceChange()
+            resetControlsForSourceChange()
             lastModeRead = -Double.infinity
             lastMenuRead = -Double.infinity
         }
-        setPlaybackRunning(active, at: now)
-        if playerChanged { updatePlayerGlyphs() }
         if netEaseRunning, let state = netEaseTrack {
             let switched = playerChanged || currentID != state.id
-            if switched || (newNetEasePosition && active) {
+            selectTrack(state.id, samePlayer: !playerChanged)
+            if switched || newNetEasePosition {
                 playbackClock.synchronize(state.current, sampledAt: netEaseSampleTime, running: active,
-                                          at: netEaseSampleTime, immediately: switched)
+                                          at: netEaseSampleTime, immediately: switched, fromCache: true)
             }
-            selectTrack(state.id, flash: !playerChanged)
         } else {
-            selectTrack(nil)
+            selectTrack(nil, samePlayer: false)
         }
+        setPlaybackRunning(active, at: now)
+        if playerChanged { updatePlayerGlyphs() }
         if !lyricsAttempted, let id = currentID { loadLyrics(id) }
     }
 
-    private func resetModeForSourceChange() {
+    private func resetControlsForSourceChange() {
+        playbackButtonState = PlaybackButtonState()
         selectedPlayMode = nil
         playModeRequest += 1
         requestedPlayMode = nil
@@ -2386,13 +2547,18 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func netEaseReadInterval(at now: Double) -> Double {
+        let trackingNetEase = player == .netEase && (panel != nil || now - lastNetEaseTrackCommand < 1.4)
+        return trackingNetEase ? 0.2 : 0.8
+    }
+
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        let checkingTrackChange = player == .netEase && now - lastNetEaseTrackCommand < 1.4
-        if !demo && now - lastPlaybackUpdate >= (checkingTrackChange ? 0.2 : 0.8) {
-            if checkingTrackChange { lastStateRead = -.infinity }
+        if !demo && now - lastPlaybackUpdate >= netEaseReadInterval(at: now) {
+            refreshMuteButton()
             updatePlayback(at: now)
         }
+        refreshPlaybackGlyph(at: now)
         renderLyrics(at: now)
     }
 
@@ -2417,12 +2583,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .first(where: { !$0.text.isEmpty })?.time) : nil
         let text: String
         if let line { text = line.text.isEmpty ? "♪" : line.text }
-        else if player == .music, let music, currentID != nil { text = music.title }
+        else if request != nil && lyrics.isEmpty { text = "" }
         else if currentID == nil { text = preferredPlayer == nil ? "音乐未在播放" : "\(targetPlayer.rawValue) 等待播放" }
-        else if request != nil { text = "等待同步歌词…" }
-        else if lyrics.isEmpty { text = "未找到同步歌词" }
         else { text = "♪" }
-        if !preview && (!lyrics.isEmpty || (player == .music && playing)) && panel == nil && controlStripState == nil &&
+        if !preview && (!lyrics.isEmpty || (currentID != nil && playing)) && panel == nil && controlStripState == nil &&
             !hidden && touchBarAvailable && !netEaseIsFrontmost {
             openPanel()
         }
@@ -2525,6 +2689,7 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-ico
     print("Karaoke mode: \(UserDefaults.standard.bool(forKey: "KaraokeMode"))")
     print("Apple Music enabled: \(UserDefaults.standard.bool(forKey: "AppleMusicEnabled"))")
 } else if CommandLine.arguments.contains("--check") {
+    precondition([Float(0), 0.1, 0.5, 0.9, 1].map(speakerWaves(for:)) == [0, 1, 2, 3, 3])
     let fixture = parseLRC("[offset:100]\n[00:02.00][00:03.25]测试\n[00:09.00]")
     precondition(fixture.count == 3 && abs(fixture[1].time - 3.15) < 0.001 && fixture[2].text.isEmpty)
     let timed = parseYRC("[1000,2100](1000,1000,0)晚风(2200,900,0)吹过")
@@ -2553,6 +2718,32 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-ico
     precondition(EntryCue(at: 5, after: nil, next: 5) == nil)
     precondition(EntryCue(at: 4, after: fixture[1], next: 5) == nil)
     precondition(EntryCue(at: 7, after: timed[0], next: 12) != nil)
+    var button = PlaybackButtonState()
+    precondition(!button.observe(running: true, at: 0) && button.showsPause == true)
+    button.beginTrackChange(at: 1, awaitingTrack: true)
+    precondition(!button.observe(running: false, at: 1.3) && button.showsPause == true)
+    button.beginTrackChange(at: 1.4)
+    precondition(!button.observe(running: true, at: 1.5) && button.showsPause == true)
+    precondition(!button.observe(running: true, at: 2.3) && button.showsPause == true)
+    button.beginTrackChange(at: 3)
+    precondition(!button.observe(running: false, at: 3.3) && button.showsPause == true)
+    precondition(!button.observe(running: false, at: 3.9) && button.showsPause == false)
+    precondition(!button.observe(running: true, at: 4) && button.showsPause == false)
+    precondition(button.observe(running: true, at: 4.31) && button.showsPause == true)
+    precondition(!button.observe(running: false, at: 5) && button.showsPause == true)
+    precondition(!button.observe(running: true, at: 5.1) && button.showsPause == true)
+    precondition(!button.observe(running: false, at: 6) && button.showsPause == true)
+    precondition(!button.observe(running: false, at: 6.4) && button.showsPause == true)
+    precondition(button.observe(running: false, at: 6.66) && button.showsPause == false)
+    precondition(!button.observe(running: true, at: 6.7) && button.showsPause == false)
+    button.beginTrackChange(at: 6.8)
+    precondition(!button.observe(running: true, at: 7.1) && button.showsPause == false)
+    button.beginTrackChange(at: 7.2, awaitingTrack: true)
+    button.pressPlayback(at: 7.3)
+    precondition(!button.observe(running: true, at: 7.35) && button.showsPause == true)
+    button.pressPlayback(at: 7.5)
+    precondition(!button.observe(running: false, at: 7.6) && button.showsPause == false)
+
     var clock = PlaybackClock()
     clock.reset(to: 10, at: 0, running: true)
     clock.synchronize(10.8, sampledAt: 1, running: true, at: 1)
@@ -2577,6 +2768,25 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--render-ico
     precondition(clock.position(at: 5) == 2)
     clock.setRunning(true, at: 6)
     precondition(clock.position(at: 7) == 3)
+    var cacheClock = PlaybackClock()
+    cacheClock.synchronize(40, sampledAt: 0, running: true, at: 0, immediately: true, fromCache: true)
+    cacheClock.synchronize(41, sampledAt: 1.2, running: true, at: 1.2, fromCache: true)
+    precondition(abs(cacheClock.position(at: 1.2) - 41.2) < 0.001)
+    cacheClock.synchronize(105, sampledAt: 2, running: true, at: 2, fromCache: true)
+    precondition(cacheClock.position(at: 2) == 105)
+    cacheClock.synchronize(42, sampledAt: 2.3, running: true, at: 2.3, fromCache: true)
+    precondition(cacheClock.position(at: 2.3) > 105)
+    cacheClock.synchronize(106, sampledAt: 2.8, running: true, at: 2.8, fromCache: true)
+    cacheClock.synchronize(18, sampledAt: 3.4, running: true, at: 3.4, fromCache: true)
+    precondition(cacheClock.position(at: 3.4) == 18)
+    cacheClock.setRunning(false, at: 4)
+    cacheClock.synchronize(65, sampledAt: 4.7, running: false, at: 4.7, fromCache: true)
+    precondition(cacheClock.position(at: 5) == 65)
+    var pausedMusic = PlaybackClock()
+    pausedMusic.synchronize(20, sampledAt: 0, running: false, at: 0, immediately: true)
+    pausedMusic.synchronize(21.1, sampledAt: 1, running: false, at: 1)
+    pausedMusic.synchronize(21.1, sampledAt: 1.2, running: false, at: 1.2)
+    precondition(pausedMusic.position(at: 1.2) == 21.1)
     precondition(karaokeShift(litWidth: 300, visibleWidth: 400, overflow: 100) == 0)
     precondition(karaokeShift(litWidth: 390, visibleWidth: 400, overflow: 100) == 42)
     let player = NetEaseState<Playback>(marker: "lastPlaying", maxEncodedLength: 1_024) { $0.id != nil }.read()
