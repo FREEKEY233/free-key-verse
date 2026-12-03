@@ -695,6 +695,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var playing: Bool { playbackClock.isRunning }
     private var menuPlaying: Bool?
     private var liked = false
+    private var netEaseFavorite: Bool?
     private var requestedFavorite: Bool?
     private var favoriteRequest = 0
     private var favoriteConfirmationDeadline: TimeInterval?
@@ -1220,7 +1221,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bar.defaultItemIdentifiers = [barID]
         bar.principalItemIdentifier = barID
         touchBarAvailable = LyricsShowBar(bar)
-        if touchBarAvailable { panel = bar }
+        if touchBarAvailable {
+            panel = bar
+            if showsMusicOptions { refreshFavorite() }
+        }
     }
 
     @objc func hidePanel() {
@@ -1512,8 +1516,17 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showsMusicOptions.toggle()
         updateMusicOptions()
         if showsMusicOptions {
-            refreshPlayerMenu()
+            refreshFavorite()
             refreshPlayMode()
+        }
+    }
+
+    private func refreshFavorite() {
+        guard !demo else { return }
+        if player == .music {
+            refreshMusic()
+        } else {
+            refreshPlayerMenu()
         }
     }
 
@@ -1728,11 +1741,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updatePlayerGlyphs() {
         let canPause = menuPlaying ?? playing
         playButton?.setGlyph(canPause ? "pause.fill" : "play.fill", label: canPause ? "暂停" : "播放")
-        if requestedFavorite ?? liked {
+        let favorite = player == .music || demo ? requestedFavorite ?? liked : netEaseFavorite
+        if favorite == true {
             let label = player == .music ? "取消喜爱" : "取消喜欢"
             likeButton?.setGlyph("heart.fill", label: label, color: NSColor(srgbRed: 0.99, green: 0.23, blue: 0.31, alpha: 1))
         } else {
-            likeButton?.setGlyph("heart", label: player == .music ? "标记为喜爱" : "喜欢歌曲")
+            let label = player == .music ? "标记为喜爱" : (favorite == nil ? "等待同步喜欢状态" : "喜欢歌曲")
+            likeButton?.setGlyph("heart", label: label, color: favorite == nil ? .lightGray : .white)
         }
         let visibleMode = visiblePlayMode
         modeButton?.setGlyph(visibleMode?.symbol ?? "ellipsis", label: visibleMode?.title ?? "正在读取播放模式")
@@ -1742,6 +1757,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !demo, player == .netEase, !readingPlayerMenu else { return }
         readingPlayerMenu = true
         lastMenuRead = ProcessInfo.processInfo.systemUptime
+        let trackRevision = favoriteRequest
         playerCommands.async { [weak self] in
             let state = LyricsReadPlayerMenuState()
             DispatchQueue.main.async { [weak self] in
@@ -1749,20 +1765,23 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.readingPlayerMenu = false
                 guard self.player == .netEase else { return }
                 let wasPlaying = self.menuPlaying
-                let wasLiked = self.liked
+                let wasLiked = self.netEaseFavorite
                 self.netEaseMenuPlaying = state.playing == .unknown ? nil : state.playing == .on
                 self.menuPlaying = self.netEaseMenuPlaying
-                if state.liked != .unknown { self.liked = state.liked == .on }
+                if trackRevision == self.favoriteRequest, self.currentID != nil, state.liked != .unknown {
+                    self.netEaseFavorite = state.liked == .on
+                }
                 let playbackChanged = self.netEaseMenuPlaying.map { $0 != self.playing } ?? false
                 if playbackChanged, let playing = self.netEaseMenuPlaying {
                     let now = ProcessInfo.processInfo.systemUptime
                     self.setPlaybackRunning(playing, at: now)
                     self.playButton?.acknowledgeStateChange()
                     self.renderLyrics(at: now)
-                } else if self.menuPlaying != wasPlaying || self.liked != wasLiked {
+                } else if self.menuPlaying != wasPlaying || self.netEaseFavorite != wasLiked {
                     self.updatePlayerGlyphs()
                 }
-                if self.liked != wasLiked && self.currentID != nil { self.likeButton?.acknowledgeStateChange() }
+                if let wasLiked, self.netEaseFavorite != wasLiked { self.likeButton?.acknowledgeStateChange() }
+                if trackRevision != self.favoriteRequest && self.currentID != nil { self.refreshPlayerMenu() }
             }
         }
     }
@@ -1942,11 +1961,16 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         request = nil
         lyricsRequestRevision += 1
         currentID = id
+        netEaseFavorite = nil
         songLyrics = SongLyrics()
         lyricsFailure = nil
         offsetTenths = id.flatMap { UserDefaults.standard.dictionary(forKey: preferenceKey)?[$0] as? Int } ?? 0
         localLyrics = id.flatMap { try? readLocalLyrics(localLyricsURL(for: $0)).1 }
         lyricsAttempted = false
+        if player == .netEase {
+            updatePlayerGlyphs()
+            if id != nil { refreshPlayerMenu() }
+        }
         if timeline != nil { closeTimeline() }
     }
 
