@@ -396,6 +396,10 @@ private func resolvedSymbol(_ symbol: String, color: NSColor, pointSize: CGFloat
     }
 }
 
+private final class ControlTransitionView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class PlaybackButton: NSButton {
     private let glyph = NSImageView()
     private var lastTouch = -Double.infinity
@@ -607,6 +611,11 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var playbackStrip: NSView?
     private var showsMusicOptions = false
     private var controls: NSView?
+    private var switchingControls = false
+    private let expandedControlMotionDuration = 0.29
+    private let stripArrowWidth: CGFloat = 16
+    private lazy var brightnessIndicator = BrightnessIndicator()
+    private var automaticKeyboardBacklightItem: NSMenuItem?
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var statusLine: NSMenuItem?
     private var trackMenuItem: NSMenuItem?
@@ -839,6 +848,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "在 Touch Bar 显示", action: #selector(reopenPanel), keyEquivalent: "").target = self
         menu.addItem(withTitle: "打开完整 macOS 控制栏", action: #selector(showNativeControlStrip), keyEquivalent: "").target = self
+        automaticKeyboardBacklightItem = menu.addItem(withTitle: "自动调节键盘背光",
+                                                     action: #selector(toggleAutomaticKeyboardBacklight),
+                                                     keyEquivalent: "")
+        automaticKeyboardBacklightItem?.target = self
         menu.addItem(withTitle: "校准歌词中轴…", action: #selector(startCalibration), keyEquivalent: "").target = self
         menu.addItem(withTitle: "收起 Touch Bar 歌词", action: #selector(hidePanel), keyEquivalent: "").target = self
         menu.addItem(withTitle: "桌面演示…", action: #selector(openPreview), keyEquivalent: "").target = self
@@ -901,6 +914,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        updateAutomaticKeyboardBacklightMenu()
         let selected = preferredPlayer.map { $0 == .netEase ? 1 : 2 } ?? 0
         for item in sourceChoices { item.state = item.tag == selected ? .on : .off }
         trackMenuItem?.isEnabled = currentID != nil
@@ -1248,16 +1262,98 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    @objc private func showExpandedControls() {
-        showsExpandedControls = true
-        display.update("", moving: false)
-        updateControls()
+    @objc private func showExpandedControls(_ sender: NSButton) {
+        switchExpandedControls(to: true, from: sender)
     }
 
-    @objc private func closeExpandedControls() {
-        showsExpandedControls = false
-        updateControls()
-        renderLyrics(at: ProcessInfo.processInfo.systemUptime)
+    @objc private func closeExpandedControls(_ sender: NSButton) {
+        switchExpandedControls(to: false, from: sender)
+    }
+
+    private func switchExpandedControls(to expanded: Bool, from sender: NSButton) {
+        afterControlFlash(sender) { [self] in
+            guard let row = controls else { return }
+            let outgoing = ControlTransitionView(frame: row.bounds)
+            outgoing.wantsLayer = true
+            outgoing.subviews = row.subviews
+
+            showsExpandedControls = expanded
+            updateControls()
+            if !expanded { renderLyrics(at: ProcessInfo.processInfo.systemUptime) }
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+                switchingControls = false
+                return
+            }
+
+            let incoming = ControlTransitionView(frame: row.bounds)
+            incoming.wantsLayer = true
+            incoming.subviews = row.subviews
+            row.wantsLayer = true
+            row.layer?.masksToBounds = true
+            let expandedPage = expanded ? incoming : outgoing
+            expandedPage.layer?.backgroundColor = NSColor.black.cgColor
+            row.addSubview(expanded ? outgoing : incoming)
+            row.addSubview(expandedPage)
+
+            let arrow = CGRect(x: row.bounds.maxX - stripWidth, y: 0,
+                               width: stripArrowWidth, height: row.bounds.height)
+            let collapsedPath = CGPath(rect: arrow, transform: nil)
+            let expandedPath = CGPath(rect: row.bounds, transform: nil)
+            let mask = CAShapeLayer()
+            mask.frame = row.bounds
+            mask.path = expanded ? expandedPath : collapsedPath
+            expandedPage.layer?.mask = mask
+
+            let reveal = CABasicAnimation(keyPath: "path")
+            reveal.fromValue = expanded ? collapsedPath : expandedPath
+            reveal.toValue = mask.path
+            reveal.duration = expandedControlMotionDuration
+            reveal.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self, weak row] in
+                guard let self, let row, self.controls === row else { return }
+                if incoming.superview === row {
+                    row.subviews = incoming.subviews
+                }
+                self.switchingControls = false
+            }
+            mask.add(reveal, forKey: "controlReveal")
+            CATransaction.commit()
+        }
+    }
+
+    private func afterControlFlash(_ sender: NSButton, perform change: @escaping () -> Void) {
+        guard !switchingControls, let row = controls else { return }
+        switchingControls = true
+        sender.wantsLayer = true
+        sender.layer?.cornerRadius = 6
+        let flash = CABasicAnimation(keyPath: "backgroundColor")
+        flash.fromValue = NSColor(white: 1, alpha: 0.30).cgColor
+        flash.toValue = sender.layer?.backgroundColor ?? NSColor.clear.cgColor
+        flash.duration = 0.11
+        flash.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        sender.layer?.add(flash, forKey: "pressHighlight")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak row, weak sender] in
+            guard let self, let row, self.controls === row else { return }
+            guard sender?.isDescendant(of: row) == true else {
+                self.switchingControls = false
+                return
+            }
+            change()
+        }
+    }
+
+    private func animateControls(duration: TimeInterval, _ change: () -> Void,
+                                 completion: @escaping () -> Void) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            change()
+        } completionHandler: {
+            completion()
+        }
     }
 
     private func stopControlStripTimer() {
@@ -1400,7 +1496,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let optionsArrow = button("chevron.right", label: "展开音乐选项",
                                   frame: CGRect(x: 216, y: 0, width: 16, height: 30),
-                                  action: #selector(toggleMusicOptions))
+                                  action: #selector(toggleMusicOptions(_:)))
         makeStripButton(optionsArrow, symbol: "Chevron", flip: true)
         leftStrip.addSubview(optionsArrow)
         musicOptionsArrow = optionsArrow
@@ -1413,7 +1509,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                    target: self, action: #selector(cyclePlayMode(_:)))
         let closeOptions = button("chevron.left", label: "收起音乐选项",
                                    frame: CGRect(x: 88, y: 0, width: 16, height: 30),
-                                   action: #selector(toggleMusicOptions))
+                                   action: #selector(toggleMusicOptions(_:)))
         makeStripButton(closeOptions, symbol: "Chevron")
         options.addSubview(like)
         options.addSubview(mode)
@@ -1446,17 +1542,18 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             strip.addSubview(control)
         }
         let right = button("chevron.left", label: "展开常用控制",
-                           frame: CGRect(x: 0, y: 0, width: 16, height: 30),
-                           action: #selector(showExpandedControls))
+                           frame: CGRect(x: 0, y: 0, width: stripArrowWidth, height: 30),
+                           action: #selector(showExpandedControls(_:)))
         makeStripButton(right, symbol: "Chevron")
         strip.addSubview(right)
     }
 
     private func renderExpandedControls(in row: NSView) {
-        let close = NSButton(title: "", target: self, action: #selector(closeExpandedControls))
+        let close = NSButton(title: "", target: self, action: #selector(closeExpandedControls(_:)))
         close.image = resolvedSymbol("xmark.circle.fill", color: NSColor(white: 0.8, alpha: 1), pointSize: 22)
         close.setAccessibilityLabel("返回歌词")
         close.isBordered = false
+        (close.cell as? NSButtonCell)?.highlightsBy = []
         close.frame = CGRect(x: 0, y: 0, width: 64, height: 30)
         row.addSubview(close)
 
@@ -1464,9 +1561,14 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let canMute = LyricsReadMute(&muted)
         let canChangeBrightness = LyricsReadBrightness() >= 0
         let canChangeVolume = LyricsReadVolume() >= 0
+        let canChangeBacklight = LyricsReadKeyboardBrightness() >= 0
         let controls: [(String, String, Selector, Bool)] = [
-            ("sun.min", "降低亮度", #selector(lowerBrightness), canChangeBrightness),
-            ("sun.max", "提高亮度", #selector(raiseBrightness), canChangeBrightness),
+            ("sun.min", "降低亮度", #selector(lowerBrightness(_:)), canChangeBrightness),
+            ("sun.max", "提高亮度", #selector(raiseBrightness(_:)), canChangeBrightness),
+            ("rectangle.3.group", "调度中心", #selector(openMissionControl(_:)), missionControlURL != nil),
+            ("square.grid.3x3", "应用列表", #selector(openAppGrid(_:)), appGridURL != nil),
+            ("light.min", "降低键盘背光", #selector(lowerKeyboardBrightness(_:)), canChangeBacklight),
+            ("light.max", "提高键盘背光", #selector(raiseKeyboardBrightness(_:)), canChangeBacklight),
             ("backward.fill", "上一首", #selector(previousTrack(_:)), true),
             ("play.fill", "播放", #selector(togglePlayback(_:)), true),
             ("forward.fill", "下一首", #selector(nextTrack(_:)), true),
@@ -1475,10 +1577,15 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("speaker.wave.1.fill", "降低音量", #selector(lowerVolume), canChangeVolume),
             ("speaker.wave.3.fill", "提高音量", #selector(raiseVolume), canChangeVolume),
         ]
-        let gap: CGFloat = 3
-        let width = floor((rowWidth - close.frame.width - 2 * gap) / CGFloat(controls.count)) - gap
+        let gap: CGFloat = 4
+        let groupBreaks = [2, 6, 9]
+        let extraGroupGap: CGFloat = 6
+        let margins = CGFloat(controls.count + 1) * gap + CGFloat(groupBreaks.count) * extraGroupGap
+        let width = (rowWidth - close.frame.width - margins) / CGFloat(controls.count)
         var x = close.frame.maxX + gap
-        for (icon, label, action, enabled) in controls {
+        for (index, item) in controls.enumerated() {
+            let (icon, label, action, enabled) = item
+            if groupBreaks.contains(index) { x += extraGroupGap }
             let control = PlaybackButton(symbol: icon, label: label,
                                          frame: CGRect(x: x, y: 0, width: width, height: 30),
                                          target: self, action: action)
@@ -1492,15 +1599,92 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updatePlayerGlyphs()
     }
 
-    @objc private func lowerBrightness() { stepBrightness(by: -1.0 / 16) }
-    @objc private func raiseBrightness() { stepBrightness(by: 1.0 / 16) }
+    private let missionControlURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.exposelauncher")
+    private let appGridURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.apps.launcher")
+        ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.launchpad.launcher")
+
+    @objc private func openMissionControl(_ sender: PlaybackButton) {
+        openSystemApp(missionControlURL, from: sender)
+    }
+
+    @objc private func openAppGrid(_ sender: PlaybackButton) {
+        openSystemApp(appGridURL, from: sender)
+    }
+
+    private func openSystemApp(_ url: URL?, from sender: PlaybackButton) {
+        sender.acknowledgePress()
+        guard !demo, let url else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+    }
+
+    @objc private func lowerKeyboardBrightness(_ sender: PlaybackButton) {
+        stepKeyboardBrightness(by: -1.0 / 16, from: sender)
+    }
+
+    @objc private func raiseKeyboardBrightness(_ sender: PlaybackButton) {
+        stepKeyboardBrightness(by: 1.0 / 16, from: sender)
+    }
+
+    private func updateAutomaticKeyboardBacklightMenu() {
+        let automatic = demo ? -1 : LyricsReadKeyboardBacklightAutomatic()
+        automaticKeyboardBacklightItem?.isHidden = automatic < 0
+        automaticKeyboardBacklightItem?.state = automatic == 1 ? .on : .off
+    }
+
+    @objc private func toggleAutomaticKeyboardBacklight() {
+        guard !demo else { return }
+        let previous = LyricsReadKeyboardBacklightAutomatic()
+        guard previous >= 0 else { return }
+        let enable = previous == 0
+        let changed = LyricsSetKeyboardBacklightAutomatic(enable)
+        updateAutomaticKeyboardBacklightMenu()
+        let level = LyricsReadKeyboardBrightness()
+        if level >= 0 {
+            let message = changed ? (enable ? "已开启自动调节" : "已切换手动调节") : "无法切换调节方式"
+            brightnessIndicator.show(.keyboard, level: CGFloat(level), status: message)
+        }
+    }
+
+    private func stepKeyboardBrightness(by delta: Float, from sender: PlaybackButton) {
+        sender.acknowledgePress()
+        guard !demo else { return }
+        let level = LyricsReadKeyboardBrightness()
+        guard level >= 0 else { return }
+        let requested = min(1, max(0, level + delta))
+        let accepted = LyricsSetKeyboardBrightness(requested)
+        let applied = LyricsReadKeyboardBrightness()
+        guard applied >= 0 else { return }
+        let status: String?
+        if delta > 0, applied == 0, LyricsKeyboardBacklightIsSuppressed(),
+           LyricsReadKeyboardBacklightAutomatic() == 1 {
+            status = "自动调节中，可在 F 菜单关闭"
+        } else if !accepted || (requested != level && abs(applied - level) < 0.0001) {
+            status = "调节未生效"
+        } else {
+            status = nil
+        }
+        brightnessIndicator.show(.keyboard, level: CGFloat(applied), status: status)
+    }
+
+    @objc private func lowerBrightness(_ sender: PlaybackButton) {
+        stepBrightness(by: -1.0 / 16, from: sender)
+    }
+
+    @objc private func raiseBrightness(_ sender: PlaybackButton) {
+        stepBrightness(by: 1.0 / 16, from: sender)
+    }
     @objc private func lowerVolume() { stepVolume(by: -1.0 / 16) }
     @objc private func raiseVolume() { stepVolume(by: 1.0 / 16) }
 
-    private func stepBrightness(by delta: Float) {
+    private func stepBrightness(by delta: Float, from sender: PlaybackButton) {
+        sender.acknowledgePress()
         guard !demo else { return }
         let level = LyricsReadBrightness()
-        if level >= 0 { _ = LyricsSetBrightness(min(1, max(0, level + delta))) }
+        guard level >= 0, LyricsSetBrightness(min(1, max(0, level + delta))) else { return }
+        let applied = LyricsReadBrightness()
+        if applied >= 0 { brightnessIndicator.show(.screen, level: CGFloat(applied)) }
     }
 
     private func stepVolume(by delta: Float) {
@@ -1589,12 +1773,28 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.layer?.backgroundColor = NSColor.clear.cgColor
     }
 
-    @objc private func toggleMusicOptions() {
-        showsMusicOptions.toggle()
-        updateMusicOptions()
-        if showsMusicOptions {
-            refreshFavorite()
-            refreshPlayMode()
+    @objc private func toggleMusicOptions(_ sender: NSButton) {
+        afterControlFlash(sender) { [self] in
+            showsMusicOptions.toggle()
+            if showsMusicOptions {
+                refreshFavorite()
+                refreshPlayMode()
+            }
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                updateMusicOptions()
+                switchingControls = false
+                return
+            }
+
+            musicOptions?.isHidden = false
+            musicOptionsArrow?.isHidden = true
+            animateControls(duration: 0.18) {
+                layoutMusicOptions(animated: true)
+            } completion: { [weak self, weak strip = playbackStrip] in
+                guard let self else { return }
+                if let strip, self.playbackStrip === strip { self.updateMusicOptions() }
+                self.switchingControls = false
+            }
         }
     }
 
@@ -1610,13 +1810,19 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateMusicOptions() {
         musicOptions?.isHidden = !showsMusicOptions
         musicOptionsArrow?.isHidden = showsMusicOptions
+        layoutMusicOptions(animated: false)
+    }
+
+    private func layoutMusicOptions(animated: Bool) {
         let visibleStripWidth = showsMusicOptions ? (musicOptions?.frame.maxX ?? stripWidth) : stripWidth
-        playbackStrip?.setFrameSize(NSSize(width: visibleStripWidth, height: 30))
+        let strip = animated ? playbackStrip?.animator() : playbackStrip
+        strip?.setFrameSize(NSSize(width: visibleStripWidth, height: 30))
         let lyricCenter = rowWidth / 2 + CGFloat(lyricCenterOffset)
         let margin = stripWidth + 14
         let leftEdge = visibleStripWidth + 14
         let lyricWidth = 2 * min(lyricCenter - leftEdge, rowWidth - margin - lyricCenter)
-        display.frame = CGRect(x: lyricCenter - lyricWidth / 2, y: 0, width: lyricWidth, height: 30)
+        let lyricView = animated ? display.animator() : display
+        lyricView.frame = CGRect(x: lyricCenter - lyricWidth / 2, y: 0, width: lyricWidth, height: 30)
         display.needsDisplay = true
     }
 
@@ -1929,6 +2135,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         playbackStrip = nil
         adjustment = nil
         showsExpandedControls = false
+        switchingControls = false
         timeline = nil
         calibrationMarker = nil
         controls = nil

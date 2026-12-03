@@ -352,6 +352,72 @@ BOOL LyricsSetBrightness(float value) {
     return set && set(display, value) == 0;
 }
 
+// CoreBrightness exposes the built-in keyboard independently of display brightness.
+@interface NSObject (LyricsKeyboardBacklight)
+- (NSArray<NSNumber *> *)copyKeyboardBacklightIDs;
+- (BOOL)isKeyboardBuiltIn:(uint64_t)keyboard;
+- (float)brightnessForKeyboard:(uint64_t)keyboard;
+- (BOOL)setBrightness:(float)value forKeyboard:(uint64_t)keyboard;
+- (BOOL)isAutoBrightnessEnabledForKeyboard:(uint64_t)keyboard;
+- (BOOL)enableAutoBrightness:(BOOL)enabled forKeyboard:(uint64_t)keyboard;
+- (BOOL)isBacklightSuppressedOnKeyboard:(uint64_t)keyboard;
+@end
+
+static id keyboardBacklightClient(void) {
+    static id client;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_LAZY)) return;
+        id candidate = [[NSClassFromString(@"KeyboardBrightnessClient") alloc] init];
+        if ([candidate respondsToSelector:@selector(copyKeyboardBacklightIDs)] &&
+            [candidate respondsToSelector:@selector(isKeyboardBuiltIn:)] &&
+            [candidate respondsToSelector:@selector(brightnessForKeyboard:)] &&
+            [candidate respondsToSelector:@selector(setBrightness:forKeyboard:)]) client = candidate;
+    });
+    return client;
+}
+
+static NSNumber *builtInKeyboard(id client) {
+    for (NSNumber *keyboard in [client copyKeyboardBacklightIDs]) {
+        if ([client isKeyboardBuiltIn:keyboard.unsignedLongLongValue]) return keyboard;
+    }
+    return nil;
+}
+
+float LyricsReadKeyboardBrightness(void) {
+    id client = keyboardBacklightClient();
+    NSNumber *keyboard = builtInKeyboard(client);
+    return keyboard ? [client brightnessForKeyboard:keyboard.unsignedLongLongValue] : -1;
+}
+
+BOOL LyricsSetKeyboardBrightness(float value) {
+    id client = keyboardBacklightClient();
+    NSNumber *keyboard = builtInKeyboard(client);
+    return keyboard && [client setBrightness:value forKeyboard:keyboard.unsignedLongLongValue];
+}
+
+int LyricsReadKeyboardBacklightAutomatic(void) {
+    id client = keyboardBacklightClient();
+    NSNumber *keyboard = builtInKeyboard(client);
+    if (!keyboard || ![client respondsToSelector:@selector(isAutoBrightnessEnabledForKeyboard:)] ||
+        ![client respondsToSelector:@selector(enableAutoBrightness:forKeyboard:)]) return -1;
+    return [client isAutoBrightnessEnabledForKeyboard:keyboard.unsignedLongLongValue];
+}
+
+BOOL LyricsSetKeyboardBacklightAutomatic(BOOL enabled) {
+    id client = keyboardBacklightClient();
+    NSNumber *keyboard = builtInKeyboard(client);
+    return keyboard && [client respondsToSelector:@selector(enableAutoBrightness:forKeyboard:)] &&
+        [client enableAutoBrightness:enabled forKeyboard:keyboard.unsignedLongLongValue];
+}
+
+BOOL LyricsKeyboardBacklightIsSuppressed(void) {
+    id client = keyboardBacklightClient();
+    NSNumber *keyboard = builtInKeyboard(client);
+    return keyboard && [client respondsToSelector:@selector(isBacklightSuppressedOnKeyboard:)] &&
+        [client isBacklightSuppressedOnKeyboard:keyboard.unsignedLongLongValue];
+}
+
 static AudioDeviceID outputDevice(void) {
     AudioObjectPropertyAddress address = {kAudioHardwarePropertyDefaultOutputDevice,
         kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};

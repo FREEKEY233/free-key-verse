@@ -20,6 +20,11 @@ typedef struct {
 LyricsPlayerMenuState LyricsReadPlayerMenuState(void);
 float LyricsReadBrightness(void);
 BOOL LyricsSetBrightness(float value);
+float LyricsReadKeyboardBrightness(void);
+BOOL LyricsSetKeyboardBrightness(float value);
+int LyricsReadKeyboardBacklightAutomatic(void);
+BOOL LyricsSetKeyboardBacklightAutomatic(BOOL enabled);
+BOOL LyricsKeyboardBacklightIsSuppressed(void);
 float LyricsReadVolume(void);
 BOOL LyricsSetVolume(float value);
 BOOL LyricsReadMute(BOOL *muted);
