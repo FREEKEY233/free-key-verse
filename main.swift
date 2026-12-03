@@ -715,6 +715,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var controlStripState: ControlStripState?
     private var controlStripTimer: Timer?
+    private var showsExpandedControls = false
     private let playerCommands = DispatchQueue(label: "local.touchbar-lyrics.player-commands")
     private let modeReads = DispatchQueue(label: "local.touchbar-lyrics.mode-reads")
     private enum Adjustment { case brightness, volume }
@@ -837,6 +838,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trackItem.submenu = trackMenu
         menu.addItem(.separator())
         menu.addItem(withTitle: "在 Touch Bar 显示", action: #selector(reopenPanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "打开完整 macOS 控制栏", action: #selector(showNativeControlStrip), keyEquivalent: "").target = self
         menu.addItem(withTitle: "校准歌词中轴…", action: #selector(startCalibration), keyEquivalent: "").target = self
         menu.addItem(withTitle: "收起 Touch Bar 歌词", action: #selector(hidePanel), keyEquivalent: "").target = self
         menu.addItem(withTitle: "桌面演示…", action: #selector(openPreview), keyEquivalent: "").target = self
@@ -883,7 +885,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 startCalibration()
             } else if CommandLine.arguments.contains("--control-strip") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.showControlStrip()
+                    self?.showNativeControlStrip()
                 }
             }
         }
@@ -1092,6 +1094,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.selectedPlayMode = .repeatAll
         model.timeline = nil
         model.adjustment = nil
+        model.showsExpandedControls = false
         model.updateControls()
         model.tick()
     }
@@ -1234,14 +1237,27 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dismiss()
     }
 
-    @objc private func showControlStrip() {
+    @objc private func showNativeControlStrip() {
         if preview { return }
         guard controlStripState == nil else { return }
+        hidden = false
         dismiss()
         controlStripState = .releasingLyrics(ProcessInfo.processInfo.systemUptime + 0.35)
         let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] _ in self?.advanceControlStrip() }
         controlStripTimer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func showExpandedControls() {
+        showsExpandedControls = true
+        display.update("", moving: false)
+        updateControls()
+    }
+
+    @objc private func closeExpandedControls() {
+        showsExpandedControls = false
+        updateControls()
+        renderLyrics(at: ProcessInfo.processInfo.systemUptime)
     }
 
     private func stopControlStripTimer() {
@@ -1355,6 +1371,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             renderAdjustment(adjustment, in: row)
             return
         }
+        if showsExpandedControls {
+            renderExpandedControls(in: row)
+            return
+        }
         if let timeline {
             row.addSubview(timeline)
             row.addSubview(button("xmark", label: "返回歌词",
@@ -1425,11 +1445,68 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             control.isEnabled = enabled || demo
             strip.addSubview(control)
         }
-        let right = button("chevron.left", label: "显示 macOS 控制栏",
+        let right = button("chevron.left", label: "展开常用控制",
                            frame: CGRect(x: 0, y: 0, width: 16, height: 30),
-                           action: #selector(showControlStrip))
+                           action: #selector(showExpandedControls))
         makeStripButton(right, symbol: "Chevron")
         strip.addSubview(right)
+    }
+
+    private func renderExpandedControls(in row: NSView) {
+        let close = NSButton(title: "", target: self, action: #selector(closeExpandedControls))
+        close.image = resolvedSymbol("xmark.circle.fill", color: NSColor(white: 0.8, alpha: 1), pointSize: 22)
+        close.setAccessibilityLabel("返回歌词")
+        close.isBordered = false
+        close.frame = CGRect(x: 0, y: 0, width: 64, height: 30)
+        row.addSubview(close)
+
+        var muted = ObjCBool(false)
+        let canMute = LyricsReadMute(&muted)
+        let canChangeBrightness = LyricsReadBrightness() >= 0
+        let canChangeVolume = LyricsReadVolume() >= 0
+        let controls: [(String, String, Selector, Bool)] = [
+            ("sun.min", "降低亮度", #selector(lowerBrightness), canChangeBrightness),
+            ("sun.max", "提高亮度", #selector(raiseBrightness), canChangeBrightness),
+            ("backward.fill", "上一首", #selector(previousTrack(_:)), true),
+            ("play.fill", "播放", #selector(togglePlayback(_:)), true),
+            ("forward.fill", "下一首", #selector(nextTrack(_:)), true),
+            (muted.boolValue ? "speaker.fill" : "speaker.slash.fill",
+             muted.boolValue ? "取消静音" : "静音", #selector(toggleMute), canMute),
+            ("speaker.wave.1.fill", "降低音量", #selector(lowerVolume), canChangeVolume),
+            ("speaker.wave.3.fill", "提高音量", #selector(raiseVolume), canChangeVolume),
+        ]
+        let gap: CGFloat = 3
+        let width = floor((rowWidth - close.frame.width - 2 * gap) / CGFloat(controls.count)) - gap
+        var x = close.frame.maxX + gap
+        for (icon, label, action, enabled) in controls {
+            let control = PlaybackButton(symbol: icon, label: label,
+                                         frame: CGRect(x: x, y: 0, width: width, height: 30),
+                                         target: self, action: action)
+            control.isEnabled = enabled || preview
+            row.addSubview(control)
+            if action == #selector(previousTrack(_:)) { previousButton = control }
+            if action == #selector(togglePlayback(_:)) { playButton = control }
+            if action == #selector(nextTrack(_:)) { nextButton = control }
+            x += width + gap
+        }
+        updatePlayerGlyphs()
+    }
+
+    @objc private func lowerBrightness() { stepBrightness(by: -1.0 / 16) }
+    @objc private func raiseBrightness() { stepBrightness(by: 1.0 / 16) }
+    @objc private func lowerVolume() { stepVolume(by: -1.0 / 16) }
+    @objc private func raiseVolume() { stepVolume(by: 1.0 / 16) }
+
+    private func stepBrightness(by delta: Float) {
+        guard !demo else { return }
+        let level = LyricsReadBrightness()
+        if level >= 0 { _ = LyricsSetBrightness(min(1, max(0, level + delta))) }
+    }
+
+    private func stepVolume(by delta: Float) {
+        guard !demo else { return }
+        let level = LyricsReadVolume()
+        if level >= 0 { _ = LyricsSetVolume(min(1, max(0, level + delta))) }
     }
 
     @objc private func openTimeline() {
@@ -1851,6 +1928,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         musicOptionsArrow = nil
         playbackStrip = nil
         adjustment = nil
+        showsExpandedControls = false
         timeline = nil
         calibrationMarker = nil
         controls = nil
@@ -2141,7 +2219,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             !hidden && touchBarAvailable && !netEaseIsFrontmost {
             openPanel()
         }
-        if controlStripState == nil && (preview || panel != nil) && adjustment == nil && calibrationOffset == nil {
+        if controlStripState == nil && (preview || panel != nil) && adjustment == nil && calibrationOffset == nil &&
+            !showsExpandedControls {
             let visibleLine = line.flatMap { $0.text.isEmpty ? nil : $0 }
             display.update(text, lyric: visibleLine, nextLine: nextTime, karaoke: karaoke,
                            clock: playbackClock, offsetTenths: offsetTenths,
