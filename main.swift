@@ -959,37 +959,37 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sourceItem.submenu = sourceMenu
         refreshMenuItem = menu.addItem(withTitle: "刷新状态", action: #selector(refreshStatus(_:)), keyEquivalent: "")
         refreshMenuItem?.target = self
-        let trackItem = menu.addItem(withTitle: "这首歌的歌词", action: nil, keyEquivalent: "")
+        let trackItem = menu.addItem(withTitle: "当前歌曲的歌词设置", action: nil, keyEquivalent: "")
         trackMenuItem = trackItem
         let trackMenu = NSMenu()
         trackMenu.autoenablesItems = false
-        lyricsOffsetItem = trackMenu.addItem(withTitle: "同步偏移 0.0 秒", action: nil, keyEquivalent: "")
+        lyricsOffsetItem = trackMenu.addItem(withTitle: "歌词时间：未调整", action: nil, keyEquivalent: "")
         lyricsOffsetItem?.isEnabled = false
-        for (title, tenths) in [("歌词早一点（0.1 秒）", 1), ("歌词晚一点（0.1 秒）", -1), ("还原同步偏移", 0)] {
+        for (title, tenths) in [("歌词提前 0.1 秒", 1), ("歌词延后 0.1 秒", -1), ("恢复原始歌词时间", 0)] {
             let item = trackMenu.addItem(withTitle: title, action: #selector(changeLyricOffset(_:)), keyEquivalent: "")
             item.target = self
             item.tag = tenths
         }
         trackMenu.addItem(.separator())
-        trackMenu.addItem(withTitle: "指定本地 LRC…", action: #selector(chooseLocalLyrics), keyEquivalent: "").target = self
-        clearOverrideItem = trackMenu.addItem(withTitle: "清除本地 LRC", action: #selector(clearLocalLyrics), keyEquivalent: "")
+        trackMenu.addItem(withTitle: "使用本地歌词文件（LRC）…", action: #selector(chooseLocalLyrics), keyEquivalent: "").target = self
+        clearOverrideItem = trackMenu.addItem(withTitle: "移除本地歌词覆盖", action: #selector(clearLocalLyrics), keyEquivalent: "")
         clearOverrideItem?.target = self
         trackItem.submenu = trackMenu
         menu.addItem(.separator())
-        menu.addItem(withTitle: "在 Touch Bar 显示", action: #selector(reopenPanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "显示 Touch Bar 歌词栏", action: #selector(reopenPanel), keyEquivalent: "").target = self
         menu.addItem(withTitle: "打开完整 macOS 控制栏", action: #selector(showNativeControlStrip), keyEquivalent: "").target = self
         automaticKeyboardBacklightItem = menu.addItem(withTitle: "自动调节键盘背光",
                                                      action: #selector(toggleAutomaticKeyboardBacklight),
                                                      keyEquivalent: "")
         automaticKeyboardBacklightItem?.target = self
-        menu.addItem(withTitle: "校准歌词中轴…", action: #selector(startCalibration), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "收起 Touch Bar 歌词", action: #selector(hidePanel), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "桌面演示…", action: #selector(openPreview), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "校准歌词居中位置…", action: #selector(startCalibration), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "隐藏 Touch Bar 歌词栏", action: #selector(hidePanel), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "在桌面预览 Touch Bar…", action: #selector(openPreview), keyEquivalent: "").target = self
         menu.addItem(.separator())
         let karaoke = menu.addItem(withTitle: "KTV 跟唱模式", action: #selector(toggleKaraoke), keyEquivalent: "")
         karaoke.target = self
         karaoke.state = usesKaraoke ? .on : .off
-        let cue = menu.addItem(withTitle: "KTV 五点进唱提示", action: #selector(toggleCue(_:)), keyEquivalent: "")
+        let cue = menu.addItem(withTitle: "KTV 开唱倒计时（五点）", action: #selector(toggleCue(_:)), keyEquivalent: "")
         cue.target = self
         cue.state = showsCue ? .on : .off
         let override = menu.addItem(withTitle: "网易云前台也由 FreeKey Verse 显示", action: #selector(toggleNetEaseOverride), keyEquivalent: "")
@@ -1049,8 +1049,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in sourceChoices { item.state = item.tag == selected ? .on : .off }
         trackMenuItem?.isEnabled = currentID != nil
         clearOverrideItem?.isEnabled = hasLocalOverride
-        lyricsOffsetItem?.title = offsetTenths == 0 ? "同步偏移 0.0 秒"
-            : String(format: "当前歌词%@ %.1f 秒", offsetTenths > 0 ? "提前" : "延后", abs(Double(offsetTenths) / 10))
+        lyricsOffsetItem?.title = offsetTenths == 0 ? "歌词时间：未调整"
+            : String(format: "歌词时间：%@ %.1f 秒", offsetTenths > 0 ? "提前" : "延后", abs(Double(offsetTenths) / 10))
         statusLine?.title = playerStatus()
         if refreshMenuItem?.isEnabled == true && refreshMenuItem?.title.contains("已读回") != true &&
             refreshMenuItem?.title.contains("未读到") != true {
@@ -1171,7 +1171,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             localLyrics = nil
             renderLyrics(at: ProcessInfo.processInfo.systemUptime)
         } catch {
-            showMessage("无法清除本地 LRC", error.localizedDescription)
+            showMessage("无法移除本地歌词覆盖", error.localizedDescription)
         }
     }
 
