@@ -1393,6 +1393,11 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    @objc private func openNativeControls(_ sender: PlaybackButton) {
+        guard !preview else { sender.acknowledgePress(); return }
+        afterControlFlash(sender) { [weak self] in self?.showNativeControlStrip() }
+    }
+
     @objc private func showExpandedControls(_ sender: NSButton) {
         switchExpandedControls(to: true, from: sender)
     }
@@ -1703,9 +1708,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("speaker.wave.2.fill", "声音开启，点按静音", #selector(toggleMute(_:)), true),
             ("speaker.wave.1.fill", "降低音量", #selector(lowerVolume), canChangeVolume),
             ("speaker.wave.3.fill", "提高音量", #selector(raiseVolume), canChangeVolume),
+            ("rectangle.bottomthird.inset.filled", "打开完整 macOS 控制栏", #selector(openNativeControls(_:)), !preview),
         ]
         let gap: CGFloat = 4
-        let groupBreaks = [2, 6, 9]
+        let groupBreaks = [2, 6, 9, 12]
         let extraGroupGap: CGFloat = 6
         let margins = CGFloat(controls.count + 1) * gap + CGFloat(groupBreaks.count) * extraGroupGap
         let width = (rowWidth - close.frame.width - margins) / CGFloat(controls.count)
@@ -1817,7 +1823,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stepVolume(by delta: Float) {
         guard !demo else { return }
         let level = LyricsReadVolume()
-        if level >= 0 { _ = LyricsSetVolume(min(1, max(0, level + delta))) }
+        if level >= 0 { _ = setControlVolume(min(1, max(0, level + delta))) }
         refreshMuteButton()
     }
 
@@ -1991,7 +1997,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            frame: CGRect(x: rowWidth - 71, y: 0, width: 71, height: 30),
                            action: #selector(closeAdjustment))
         let value = kind == .brightness ? LyricsReadBrightness() : LyricsReadVolume()
-        let slider = NSSlider(value: Double(max(value, 0)), minValue: 0, maxValue: 1,
+        var muted = ObjCBool(false)
+        let isSilenced = kind == .volume && LyricsReadMute(&muted) && muted.boolValue
+        let slider = NSSlider(value: isSilenced ? 0 : Double(max(value, 0)), minValue: 0, maxValue: 1,
                               target: self, action: #selector(adjustSlider(_:)))
         slider.setAccessibilityLabel(kind == .brightness ? "内建屏亮度" : "系统音量")
         slider.isContinuous = true
@@ -2003,9 +2011,30 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func adjustSlider(_ slider: NSSlider) {
         guard !demo, let adjustment else { return }
-        let value = slider.floatValue
-        let applied = adjustment == .brightness ? LyricsSetBrightness(value) : LyricsSetVolume(value)
-        if !applied { updateControls() }
+        let rawValue = slider.floatValue
+        // The visual ends sit a few points inside AppKit's slider hit area.
+        let value: Float
+        switch rawValue {
+        case ...0.03: value = 0
+        case 0.97...: value = 1
+        default: value = rawValue
+        }
+        let applied = adjustment == .brightness ? LyricsSetBrightness(value) : setControlVolume(value)
+        if applied {
+            if value != rawValue { slider.floatValue = value }
+        } else {
+            updateControls()
+        }
+    }
+
+    private func setControlVolume(_ volume: Float) -> Bool {
+        guard LyricsSetVolume(volume) else { return false }
+        var muted = ObjCBool(false)
+        let shouldMute = volume == 0
+        if LyricsReadMute(&muted), muted.boolValue != shouldMute {
+            _ = LyricsSetMute(shouldMute)
+        }
+        return true
     }
 
     private func refreshMuteButton() {
@@ -2032,7 +2061,11 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if LyricsReadMute(&muted) {
                 let volume = LyricsReadVolume()
                 if !muted.boolValue, volume >= 0 { lastAudibleVolume = volume }
-                _ = LyricsSetMute(!muted.boolValue)
+                if muted.boolValue, volume == 0, let lastAudibleVolume, lastAudibleVolume > 0 {
+                    _ = setControlVolume(lastAudibleVolume)
+                } else {
+                    _ = LyricsSetMute(!muted.boolValue)
+                }
             }
             refreshMuteButton()
         }
