@@ -116,14 +116,15 @@ final class VerseTimeline: NSView {
     }
 }
 
-final class BrightnessIndicator {
+final class ControlIndicator {
     enum Target {
-        case screen, keyboard
+        case screen, keyboard, volume(muted: Bool)
 
         var title: String {
             switch self {
             case .screen: String(localized: "显示器", defaultValue: "显示器")
             case .keyboard: String(localized: "键盘背光", defaultValue: "键盘背光")
+            case .volume(let muted): muted ? "系统音量 · 已静音" : "系统音量"
             }
         }
 
@@ -131,6 +132,7 @@ final class BrightnessIndicator {
             switch self {
             case .screen: ("sun.min.fill", "sun.max.fill")
             case .keyboard: ("light.min", "light.max")
+            case .volume(let muted): ("speaker.fill", muted ? "speaker.slash.fill" : "speaker.wave.3.fill")
             }
         }
     }
@@ -139,7 +141,7 @@ final class BrightnessIndicator {
     private let title = NSTextField(labelWithString: "")
     private let lowIcon = NSImageView(frame: NSRect(x: 13, y: 14, width: 16, height: 16))
     private let highIcon = NSImageView(frame: NSRect(x: 263, y: 14, width: 16, height: 16))
-    private let scale = BrightnessScale(frame: NSRect(x: 34, y: 10, width: 224, height: 15))
+    private let scale = ControlScale(frame: NSRect(x: 34, y: 10, width: 224, height: 15))
     private let panel: NSPanel
     private var hideTimer: Timer?
 
@@ -234,7 +236,7 @@ final class BrightnessIndicator {
     }
 }
 
-private final class BrightnessScale: NSView {
+private final class ControlScale: NSView {
     var level: CGFloat = 0 {
         didSet { needsDisplay = true }
     }

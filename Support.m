@@ -4,6 +4,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <AudioToolbox/AudioHardwareService.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/hidsystem/ev_keymap.h>
 #import <ScriptingBridge/ScriptingBridge.h>
 #import <dlfcn.h>
 
@@ -352,6 +353,97 @@ BOOL LyricsSetBrightness(float value) {
     return set && set(display, value) == 0;
 }
 
+typedef CGError (*ConfigureDisplayEnabled)(CGDisplayConfigRef, CGDirectDisplayID, bool);
+
+static void *screenConfigurationLibrary(void) {
+    static void *library;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+    });
+    return library;
+}
+
+CGDirectDisplayID LyricsBuiltInScreen(void) {
+    CGDirectDisplayID online = builtInDisplay();
+    if (online) return online;
+
+    void *library = screenConfigurationLibrary();
+    if (!library) return 0;
+    CGError (*list)(uint32_t, CGDirectDisplayID *, uint32_t *) = dlsym(library, "SLSGetDisplayList");
+    CGDirectDisplayID displays[16];
+    uint32_t count = 0;
+    if (!list || list(16, displays, &count) != kCGErrorSuccess) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (CGDisplayIsBuiltin(displays[i]) == 1) return displays[i];
+    }
+    return 0;
+}
+
+BOOL LyricsCanSwitchBuiltInScreen(void) {
+    void *library = screenConfigurationLibrary();
+    return library && dlsym(library, "SLSConfigureDisplayEnabled");
+}
+
+static BOOL configureScreens(NSArray<NSNumber *> *displays, BOOL enabled) {
+    void *library = screenConfigurationLibrary();
+    if (!library) return NO;
+    ConfigureDisplayEnabled configure = dlsym(library, "SLSConfigureDisplayEnabled");
+    CGDisplayConfigRef config;
+    if (!configure || CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) return NO;
+    for (NSNumber *display in displays) {
+        CGDirectDisplayID identifier = display.unsignedIntValue;
+        if (CGDisplayIsOnline(identifier) == (enabled ? 1 : 0)) continue;
+        if (configure(config, identifier, enabled) != kCGErrorSuccess) {
+            CGCancelDisplayConfiguration(config);
+            return NO;
+        }
+    }
+    return CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess;
+}
+
+BOOL LyricsSetBuiltInScreenEnabled(CGDirectDisplayID display, BOOL enabled) {
+    if (!display || CGDisplayIsBuiltin(display) != 1) return NO;
+    if (CGDisplayIsOnline(display) == (enabled ? 1 : 0)) return YES;
+    return configureScreens(@[@(display)], enabled);
+}
+
+static BOOL isPhysicalExternalScreen(CGDirectDisplayID display) {
+    if (!display || CGDisplayIsBuiltin(display) != 0) return NO;
+
+    typedef CFDictionaryRef (*CreateDisplayInfo)(CGDirectDisplayID);
+    static CreateDisplayInfo createInfo;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *library = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY);
+        if (library) createInfo = dlsym(library, "CoreDisplay_DisplayCreateInfoDictionary");
+    });
+    if (!createInfo) return NO;
+    NSDictionary *info = CFBridgingRelease(createInfo(display));
+    NSNumber *isVirtual = info[@"kCGDisplayIsVirtualDevice"];
+    NSNumber *isAirPlay = info[@"kCGDisplayIsAirPlay"];
+    return [isVirtual isEqualToNumber:@NO] && !isAirPlay.boolValue;
+}
+
+NSArray<NSNumber *> *LyricsExternalScreens(void) {
+    CGDirectDisplayID displays[32];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(32, displays, &count) != kCGErrorSuccess) return @[];
+    NSMutableArray<NSNumber *> *external = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; i++) {
+        if (isPhysicalExternalScreen(displays[i])) [external addObject:@(displays[i])];
+    }
+    return external;
+}
+
+BOOL LyricsSetExternalScreensEnabled(NSArray<NSNumber *> *displays, BOOL enabled) {
+    if (displays.count == 0) return NO;
+    for (NSNumber *display in displays) {
+        if (!isPhysicalExternalScreen(display.unsignedIntValue)) return NO;
+    }
+    return configureScreens(displays, enabled);
+}
+
 // CoreBrightness exposes the built-in keyboard independently of display brightness.
 @interface NSObject (LyricsKeyboardBacklight)
 - (NSArray<NSNumber *> *)copyKeyboardBacklightIDs;
@@ -449,6 +541,25 @@ BOOL LyricsSetVolume(float value) {
     if (device == kAudioObjectUnknown) return NO;
     AudioObjectPropertyAddress address = volumeAddress(device);
     return AudioObjectSetPropertyData(device, &address, 0, NULL, sizeof(value), &value) == 0;
+}
+
+BOOL LyricsPostVolumeKey(BOOL increase) {
+    if (!CGPreflightPostEventAccess()) return NO;
+    int key = increase ? NX_KEYTYPE_SOUND_UP : NX_KEYTYPE_SOUND_DOWN;
+    NSTimeInterval timestamp = NSProcessInfo.processInfo.systemUptime;
+    // A system media key lets macOS change the volume and present its own HUD.
+    NSEvent *down = [NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint
+        modifierFlags:0xA00 timestamp:timestamp windowNumber:0 context:nil
+        subtype:8 data1:(key << 16) | 0xA00 data2:-1];
+    NSEvent *up = [NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint
+        modifierFlags:0xB00 timestamp:timestamp windowNumber:0 context:nil
+        subtype:8 data1:(key << 16) | 0xB00 data2:-1];
+    CGEventRef downEvent = down.CGEvent;
+    CGEventRef upEvent = up.CGEvent;
+    if (!downEvent || !upEvent) return NO;
+    CGEventPost(kCGHIDEventTap, downEvent);
+    CGEventPost(kCGHIDEventTap, upEvent);
+    return YES;
 }
 
 BOOL LyricsReadMute(BOOL *muted) {

@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Darwin
 import QuartzCore
 import CoreText
@@ -425,8 +426,11 @@ private func speakerWaves(for volume: Float) -> Int {
 
 private func volumeGlyph(waves: Int, muted: Bool) -> NSImage? {
     let name = waves == 0 ? "speaker.fill" : "speaker.wave.\(waves).fill"
-    let color = muted ? NSColor(white: 0.56, alpha: 1) : .white
-    guard let speaker = resolvedSymbol(name, color: color, pointSize: 17, weight: .medium) else { return nil }
+    let waveColor: NSColor = muted ? NSColor(white: 0.56, alpha: 1) : .white
+    let configuration = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+        .applying(.init(paletteColors: [.white, waveColor]))
+    guard let speaker = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+        .withSymbolConfiguration(configuration) else { return nil }
     return NSImage(size: NSSize(width: 31, height: 22), flipped: false) { rect in
         guard let context = NSGraphicsContext.current?.cgContext else { return false }
         context.saveGState()
@@ -453,6 +457,30 @@ private func volumeGlyph(waves: Int, muted: Bool) -> NSImage? {
 
         context.endTransparencyLayer()
         context.restoreGState()
+        return true
+    }
+}
+
+private func volumeStepGlyph(increase: Bool, level: Int) -> NSImage? {
+    guard let speaker = resolvedSymbol("speaker.fill", color: .white, pointSize: 17, weight: .medium) else { return nil }
+    let strength = increase ? level : 8 - level
+    let halfLength = 2.5 + CGFloat(strength) * 0.75
+    return NSImage(size: NSSize(width: 40, height: 22), flipped: false) { rect in
+        speaker.draw(in: NSRect(x: rect.minX + 2, y: rect.midY - speaker.size.height / 2,
+                                width: speaker.size.width, height: speaker.size.height))
+        // Keep both ends inside the image at the largest size, with a fixed center.
+        let center = NSPoint(x: rect.minX + 29, y: rect.midY)
+        let mark = NSBezierPath()
+        mark.lineWidth = 2
+        mark.lineCapStyle = .round
+        mark.move(to: NSPoint(x: center.x - halfLength, y: center.y))
+        mark.line(to: NSPoint(x: center.x + halfLength, y: center.y))
+        if increase {
+            mark.move(to: NSPoint(x: center.x, y: center.y - halfLength))
+            mark.line(to: NSPoint(x: center.x, y: center.y + halfLength))
+        }
+        NSColor.white.setStroke()
+        mark.stroke()
         return true
     }
 }
@@ -514,6 +542,7 @@ private final class PlaybackButton: NSButton {
     private var showsPause: Bool?
     private(set) var showsMuted: Bool?
     private var shownWaves: Int?
+    private var shownVolumeLevel: Int?
     private static let restingBackground = NSColor(white: 0.21, alpha: 1)
 
     convenience init(symbol: String, label: String, frame: NSRect, target: AnyObject, action: Selector) {
@@ -566,6 +595,14 @@ private final class PlaybackButton: NSButton {
         shownWaves = waves
         let label = muted ? "已静音，点按取消静音" : "声音开启，点按静音"
         setGlyphImage(volumeGlyph(waves: waves, muted: muted), label: label)
+    }
+
+    func showVolumeStep(increase: Bool, volume: Float) {
+        let level = Int((min(1, max(0, volume)) * 8).rounded())
+        guard shownVolumeLevel != level else { return }
+        shownVolumeLevel = level
+        setGlyphImage(volumeStepGlyph(increase: increase, level: level),
+                      label: increase ? "提高音量" : "降低音量")
     }
 
     func acknowledgePress() {
@@ -733,6 +770,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let display = LyricLine()
     private var playButton: PlaybackButton?
     private var muteButton: PlaybackButton?
+    private var lowerVolumeButton: PlaybackButton?
+    private var raiseVolumeButton: PlaybackButton?
+    private var demoVolume: Float = 0.5
     private var lastAudibleVolume: Float?
     private var likeButton: PlaybackButton?
     private var modeButton: PlaybackButton?
@@ -744,8 +784,16 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var switchingControls = false
     private let expandedControlMotionDuration = 0.29
     private let stripArrowWidth: CGFloat = 16
-    private lazy var brightnessIndicator = BrightnessIndicator()
+    private lazy var controlIndicator = ControlIndicator()
     private var automaticKeyboardBacklightItem: NSMenuItem?
+    private var builtInScreenMenuItem: NSMenuItem?
+    private var disabledBuiltInScreen: CGDirectDisplayID?
+    private var builtInScreenButton: PlaybackButton?
+    private var externalScreensMenuItem: NSMenuItem?
+    private var externalScreensButton: PlaybackButton?
+    private var disabledExternalScreens: [NSNumber] = []
+    private var restoreDisplaysHotKey: EventHotKeyRef?
+    private var restoreDisplaysHandler: EventHandlerRef?
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var statusLine: NSMenuItem?
     private var trackMenuItem: NSMenuItem?
@@ -978,6 +1026,17 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "显示 Touch Bar 歌词栏", action: #selector(reopenPanel), keyEquivalent: "").target = self
         menu.addItem(withTitle: "打开完整 macOS 控制栏", action: #selector(showNativeControlStrip), keyEquivalent: "").target = self
+        builtInScreenMenuItem = menu.addItem(withTitle: "关闭内建屏", action: #selector(toggleBuiltInScreen), keyEquivalent: "")
+        builtInScreenMenuItem?.target = self
+        externalScreensMenuItem = menu.addItem(withTitle: "关闭外接屏", action: #selector(toggleExternalScreens), keyEquivalent: "")
+        externalScreensMenuItem?.target = self
+        let restoreScreensItem = menu.addItem(withTitle: "恢复显示屏", action: #selector(restoreDisplays), keyEquivalent: "")
+        restoreScreensItem.target = self
+        restoreScreensItem.isEnabled = !demo
+        if !demo && registerRestoreDisplaysHotKey() {
+            restoreScreensItem.keyEquivalent = "0"
+            restoreScreensItem.keyEquivalentModifierMask = [.control, .option, .command]
+        }
         automaticKeyboardBacklightItem = menu.addItem(withTitle: "自动调节键盘背光",
                                                      action: #selector(toggleAutomaticKeyboardBacklight),
                                                      keyEquivalent: "")
@@ -1006,6 +1065,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 FreeKey Verse", action: #selector(quit), keyEquivalent: "q").target = self
         status.menu = menu
+        updateScreenControls()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenConfigurationChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(screenWoke), name: NSWorkspace.screensDidWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -1044,6 +1107,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        updateScreenControls()
         updateAutomaticKeyboardBacklightMenu()
         let selected = preferredPlayer.map { $0 == .netEase ? 1 : 2 } ?? 0
         for item in sourceChoices { item.state = item.tag == selected ? .on : .off }
@@ -1245,6 +1309,9 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        restoreDisplays()
+        if let restoreDisplaysHotKey { UnregisterEventHotKey(restoreDisplaysHotKey) }
+        if let restoreDisplaysHandler { RemoveEventHandler(restoreDisplaysHandler) }
         timer?.invalidate()
         netEaseTimer?.invalidate()
         stopControlStripTimer()
@@ -1587,8 +1654,12 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateControls() {
         guard let row = controls else { return }
         row.subviews = []
+        builtInScreenButton = nil
+        externalScreensButton = nil
         playButton = nil
         muteButton = nil
+        lowerVolumeButton = nil
+        raiseVolumeButton = nil
         likeButton = nil
         modeButton = nil
         playbackStrip = nil
@@ -1675,7 +1746,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                    target: self, action: #selector(toggleMute(_:)))
         strip.addSubview(mute)
         muteButton = mute
-        refreshMuteButton()
+        refreshVolumeControls()
         let right = button("chevron.left", label: "展开常用控制",
                            frame: CGRect(x: 0, y: 0, width: stripArrowWidth, height: 30),
                            action: #selector(showExpandedControls(_:)))
@@ -1698,6 +1769,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let controls: [(String, String, Selector, Bool)] = [
             ("sun.min", "降低亮度", #selector(lowerBrightness(_:)), canChangeBrightness),
             ("sun.max", "提高亮度", #selector(raiseBrightness(_:)), canChangeBrightness),
+            ("laptopcomputer", "关闭内建屏", #selector(pressBuiltInScreenButton(_:)), true),
+            ("display", "关闭外接屏", #selector(pressExternalScreensButton(_:)), true),
             ("rectangle.3.group", "调度中心", #selector(openMissionControl(_:)), missionControlURL != nil),
             ("square.grid.3x3", "应用列表", #selector(openAppGrid(_:)), appGridURL != nil),
             ("light.min", "降低键盘背光", #selector(lowerKeyboardBrightness(_:)), canChangeBacklight),
@@ -1706,12 +1779,12 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("play.fill", "播放", #selector(togglePlayback(_:)), true),
             ("forward.fill", "下一首", #selector(nextTrack(_:)), true),
             ("speaker.wave.2.fill", "声音开启，点按静音", #selector(toggleMute(_:)), true),
-            ("speaker.wave.1.fill", "降低音量", #selector(lowerVolume), canChangeVolume),
-            ("speaker.wave.3.fill", "提高音量", #selector(raiseVolume), canChangeVolume),
+            ("minus", "降低音量", #selector(lowerVolume(_:)), canChangeVolume),
+            ("plus", "提高音量", #selector(raiseVolume(_:)), canChangeVolume),
             ("rectangle.bottomthird.inset.filled", "打开完整 macOS 控制栏", #selector(openNativeControls(_:)), !preview),
         ]
         let gap: CGFloat = 4
-        let groupBreaks = [2, 6, 9, 12]
+        let groupBreaks = [4, 8, 11, 14]
         let extraGroupGap: CGFloat = 6
         let margins = CGFloat(controls.count + 1) * gap + CGFloat(groupBreaks.count) * extraGroupGap
         let width = (rowWidth - close.frame.width - margins) / CGFloat(controls.count)
@@ -1719,17 +1792,129 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (index, item) in controls.enumerated() {
             let (icon, label, action, enabled) = item
             if groupBreaks.contains(index) { x += extraGroupGap }
-            let control = PlaybackButton(symbol: icon, label: label,
-                                         frame: CGRect(x: x, y: 0, width: width, height: 30),
-                                         target: self, action: action)
+            let isVolumeStep = action == #selector(lowerVolume(_:)) || action == #selector(raiseVolume(_:))
+            // Align the image center to a physical pixel on the 2× Touch Bar.
+            let frame = isVolumeStep
+                ? CGRect(x: (x * 2).rounded() / 2, y: 0, width: width.rounded(), height: 30)
+                : CGRect(x: x, y: 0, width: width, height: 30)
+            let control = PlaybackButton(symbol: icon, label: label, frame: frame, target: self, action: action)
             control.isEnabled = enabled || preview
             row.addSubview(control)
             if action == #selector(togglePlayback(_:)) { playButton = control }
             if action == #selector(toggleMute(_:)) { muteButton = control }
+            if action == #selector(lowerVolume(_:)) { lowerVolumeButton = control }
+            if action == #selector(raiseVolume(_:)) { raiseVolumeButton = control }
+            if action == #selector(pressBuiltInScreenButton(_:)) { builtInScreenButton = control }
+            if action == #selector(pressExternalScreensButton(_:)) { externalScreensButton = control }
             x += width + gap
         }
-        refreshMuteButton()
+        refreshVolumeControls()
+        updateScreenControls()
         updatePlayerGlyphs()
+    }
+
+    private func registerRestoreDisplaysHotKey() -> Bool {
+        let signature: OSType = 0x46564D43
+        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let target = GetApplicationEventTarget()
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let result = InstallEventHandler(target, { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
+            var identifier = EventHotKeyID()
+            let result = GetEventParameter(event, OSType(kEventParamDirectObject), OSType(typeEventHotKeyID),
+                                           nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier)
+            guard result == noErr, identifier.signature == 0x46564D43, identifier.id == 1 else {
+                return OSStatus(eventNotHandledErr)
+            }
+            Unmanaged<LyricsApp>.fromOpaque(context).takeUnretainedValue().restoreDisplays()
+            return noErr
+        }, 1, &event, context, &restoreDisplaysHandler)
+        guard result == noErr else { return false }
+        return RegisterEventHotKey(UInt32(kVK_ANSI_0), UInt32(controlKey | optionKey | cmdKey),
+                                   EventHotKeyID(signature: signature, id: 1), target, 0, &restoreDisplaysHotKey) == noErr
+    }
+
+    @objc private func restoreDisplays() {
+        if let display = disabledBuiltInScreen, LyricsSetBuiltInScreenEnabled(display, true) {
+            disabledBuiltInScreen = nil
+        }
+        if !disabledExternalScreens.isEmpty, LyricsSetExternalScreensEnabled(disabledExternalScreens, true) {
+            disabledExternalScreens.removeAll()
+        }
+        updateScreenControls()
+    }
+
+    private func updateScreenControls() {
+        let display = disabledBuiltInScreen ?? LyricsBuiltInScreen()
+        let available = !demo && display != 0 && LyricsCanSwitchBuiltInScreen()
+        let online = display != 0 && CGDisplayIsOnline(display) == 1
+        let title = online || display == 0 ? "关闭内建屏" : "打开内建屏"
+        let external = LyricsExternalScreens()
+        let enabled = available && (!online || !external.isEmpty || restoreDisplaysHotKey != nil)
+        builtInScreenMenuItem?.title = title
+        builtInScreenMenuItem?.isEnabled = enabled
+        builtInScreenButton?.setGlyph(online ? "laptopcomputer" : "laptopcomputer.slash", label: title)
+        builtInScreenButton?.isEnabled = enabled
+
+        let restoring = !disabledExternalScreens.isEmpty
+        let hasExternalScreen = !external.isEmpty
+        let externalTitle = restoring ? "打开外接屏" : (hasExternalScreen ? "关闭外接屏" : "未检测到外接屏")
+        let externalEnabled = !demo && LyricsCanSwitchBuiltInScreen()
+            && (restoring || (hasExternalScreen && (online || restoreDisplaysHotKey != nil)))
+        externalScreensMenuItem?.title = externalTitle
+        externalScreensMenuItem?.isEnabled = externalEnabled
+        externalScreensButton?.setGlyph(restoring ? "rectangle.on.rectangle.slash" : "display",
+                                        label: externalTitle,
+                                        color: externalEnabled ? .white : NSColor(white: 0.48, alpha: 1))
+        externalScreensButton?.isEnabled = externalEnabled
+    }
+
+    @objc private func screenConfigurationChanged() {
+        if let display = disabledBuiltInScreen, CGDisplayIsOnline(display) == 1 {
+            disabledBuiltInScreen = nil
+        }
+        updateControls()
+        updateScreenControls()
+    }
+
+    @objc private func toggleBuiltInScreen() {
+        guard !demo else { return }
+        let display = disabledBuiltInScreen ?? LyricsBuiltInScreen()
+        guard display != 0 else { return }
+        let enable = CGDisplayIsOnline(display) == 0
+        guard enable || !LyricsExternalScreens().isEmpty || restoreDisplaysHotKey != nil else { return }
+        guard LyricsSetBuiltInScreenEnabled(display, enable) else {
+            showMessage("内建屏未切换", "macOS 没有完成显示器切换。")
+            return
+        }
+        disabledBuiltInScreen = enable ? nil : display
+        updateControls()
+        updateScreenControls()
+    }
+
+    @objc private func pressBuiltInScreenButton(_ sender: PlaybackButton) {
+        sender.acknowledgePress()
+        toggleBuiltInScreen()
+    }
+
+    @objc private func pressExternalScreensButton(_ sender: PlaybackButton) {
+        sender.acknowledgePress()
+        toggleExternalScreens()
+    }
+
+    @objc private func toggleExternalScreens() {
+        guard !demo else { return }
+        let restoring = !disabledExternalScreens.isEmpty
+        let displays = restoring ? disabledExternalScreens : LyricsExternalScreens()
+        guard !displays.isEmpty else { return }
+        let internalScreen = LyricsBuiltInScreen()
+        guard restoring || CGDisplayIsOnline(internalScreen) == 1 || restoreDisplaysHotKey != nil else { return }
+        guard LyricsSetExternalScreensEnabled(displays, restoring) else {
+            showMessage("外接屏未切换", "请确认外接屏仍连接到 Mac。")
+            return
+        }
+        disabledExternalScreens = restoring ? [] : displays
+        updateScreenControls()
     }
 
     private let missionControlURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.exposelauncher")
@@ -1776,7 +1961,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let level = LyricsReadKeyboardBrightness()
         if level >= 0 {
             let message = changed ? (enable ? "已开启自动调节" : "已切换手动调节") : "无法切换调节方式"
-            brightnessIndicator.show(.keyboard, level: CGFloat(level), status: message)
+            controlIndicator.show(.keyboard, level: CGFloat(level), status: message)
         }
     }
 
@@ -1798,7 +1983,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             status = nil
         }
-        brightnessIndicator.show(.keyboard, level: CGFloat(applied), status: status)
+        controlIndicator.show(.keyboard, level: CGFloat(applied), status: status)
     }
 
     @objc private func lowerBrightness(_ sender: PlaybackButton) {
@@ -1808,8 +1993,13 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func raiseBrightness(_ sender: PlaybackButton) {
         stepBrightness(by: 1.0 / 16, from: sender)
     }
-    @objc private func lowerVolume() { stepVolume(by: -1.0 / 16) }
-    @objc private func raiseVolume() { stepVolume(by: 1.0 / 16) }
+    @objc private func lowerVolume(_ sender: PlaybackButton) {
+        stepVolume(increase: false, from: sender)
+    }
+
+    @objc private func raiseVolume(_ sender: PlaybackButton) {
+        stepVolume(increase: true, from: sender)
+    }
 
     private func stepBrightness(by delta: Float, from sender: PlaybackButton) {
         sender.acknowledgePress()
@@ -1817,14 +2007,26 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let level = LyricsReadBrightness()
         guard level >= 0, LyricsSetBrightness(min(1, max(0, level + delta))) else { return }
         let applied = LyricsReadBrightness()
-        if applied >= 0 { brightnessIndicator.show(.screen, level: CGFloat(applied)) }
+        if applied >= 0 { controlIndicator.show(.screen, level: CGFloat(applied)) }
     }
 
-    private func stepVolume(by delta: Float) {
-        guard !demo else { return }
+    private func stepVolume(increase: Bool, from sender: PlaybackButton) {
+        sender.acknowledgePress()
+        let delta: Float = increase ? 1.0 / 16 : -1.0 / 16
+        if demo {
+            demoVolume = min(1, max(0, demoVolume + delta))
+            refreshVolumeControls()
+            return
+        }
+        var muted = ObjCBool(false)
+        _ = LyricsReadMute(&muted)
+        // macOS media keys unmute the output. Write the level directly while muted.
+        if !muted.boolValue, LyricsPostVolumeKey(increase) { return }
         let level = LyricsReadVolume()
-        if level >= 0 { _ = setControlVolume(min(1, max(0, level + delta))) }
-        refreshMuteButton()
+        guard level >= 0 else { return }
+        guard setControlVolume(min(1, max(0, level + delta))) else { return }
+        showVolumeIndicator()
+        refreshVolumeControls()
     }
 
     @objc private func openTimeline() {
@@ -1997,9 +2199,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                            frame: CGRect(x: rowWidth - 71, y: 0, width: 71, height: 30),
                            action: #selector(closeAdjustment))
         let value = kind == .brightness ? LyricsReadBrightness() : LyricsReadVolume()
-        var muted = ObjCBool(false)
-        let isSilenced = kind == .volume && LyricsReadMute(&muted) && muted.boolValue
-        let slider = NSSlider(value: isSilenced ? 0 : Double(max(value, 0)), minValue: 0, maxValue: 1,
+        let slider = NSSlider(value: Double(max(value, 0)), minValue: 0, maxValue: 1,
                               target: self, action: #selector(adjustSlider(_:)))
         slider.setAccessibilityLabel(kind == .brightness ? "内建屏亮度" : "系统音量")
         slider.isContinuous = true
@@ -2022,52 +2222,57 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let applied = adjustment == .brightness ? LyricsSetBrightness(value) : setControlVolume(value)
         if applied {
             if value != rawValue { slider.floatValue = value }
+            if adjustment == .volume { showVolumeIndicator() }
         } else {
             updateControls()
         }
     }
 
+    private func showVolumeIndicator() {
+        let level = LyricsReadVolume()
+        guard level >= 0 else { return }
+        var muted = ObjCBool(false)
+        _ = LyricsReadMute(&muted)
+        controlIndicator.show(.volume(muted: muted.boolValue), level: CGFloat(level))
+    }
+
     private func setControlVolume(_ volume: Float) -> Bool {
         guard LyricsSetVolume(volume) else { return false }
-        var muted = ObjCBool(false)
-        let shouldMute = volume == 0
-        if LyricsReadMute(&muted), muted.boolValue != shouldMute {
-            _ = LyricsSetMute(shouldMute)
-        }
+        if volume == 0 { _ = LyricsSetMute(true) }
         return true
     }
 
-    private func refreshMuteButton() {
+    private func refreshVolumeControls() {
         guard let muteButton else { return }
-        if demo {
-            muteButton.showMuteState(muteButton.showsMuted == true, volume: 0.5)
-            return
+        let volume = demo ? demoVolume : LyricsReadVolume()
+        var muted = ObjCBool(muteButton.showsMuted == true)
+        muteButton.isEnabled = demo || LyricsReadMute(&muted)
+        if muteButton.isEnabled {
+            if !demo, !muted.boolValue, volume >= 0 { lastAudibleVolume = volume }
+            let displayedVolume = muted.boolValue && !demo && volume <= 0 ? lastAudibleVolume ?? volume : volume
+            muteButton.showMuteState(muted.boolValue, volume: max(0, displayedVolume))
         }
-        var muted = ObjCBool(false)
-        muteButton.isEnabled = LyricsReadMute(&muted)
-        guard muteButton.isEnabled else { return }
-        let volume = LyricsReadVolume()
-        if !muted.boolValue, volume >= 0 { lastAudibleVolume = volume }
-        let displayedVolume = muted.boolValue ? lastAudibleVolume ?? volume : volume
-        muteButton.showMuteState(muted.boolValue, volume: max(0, displayedVolume))
+        lowerVolumeButton?.isEnabled = volume >= 0
+        raiseVolumeButton?.isEnabled = volume >= 0
+        lowerVolumeButton?.showVolumeStep(increase: false, volume: volume)
+        raiseVolumeButton?.showVolumeStep(increase: true, volume: volume)
     }
 
     @objc private func toggleMute(_ sender: PlaybackButton) {
         sender.acknowledgePress()
         if demo {
-            sender.showMuteState(sender.showsMuted != true, volume: 0.5)
+            sender.showMuteState(sender.showsMuted != true, volume: demoVolume)
         } else {
             var muted = ObjCBool(false)
             if LyricsReadMute(&muted) {
                 let volume = LyricsReadVolume()
                 if !muted.boolValue, volume >= 0 { lastAudibleVolume = volume }
                 if muted.boolValue, volume == 0, let lastAudibleVolume, lastAudibleVolume > 0 {
-                    _ = setControlVolume(lastAudibleVolume)
-                } else {
-                    _ = LyricsSetMute(!muted.boolValue)
+                    guard LyricsSetVolume(lastAudibleVolume) else { return }
                 }
+                _ = LyricsSetMute(!muted.boolValue)
             }
-            refreshMuteButton()
+            refreshVolumeControls()
         }
     }
 
@@ -2323,6 +2528,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         display.update("", moving: false)
         playButton = nil
         muteButton = nil
+        lowerVolumeButton = nil
+        raiseVolumeButton = nil
         likeButton = nil
         modeButton = nil
         musicOptions = nil
@@ -2588,7 +2795,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
         if !demo && now - lastPlaybackUpdate >= netEaseReadInterval(at: now) {
-            refreshMuteButton()
+            refreshVolumeControls()
             updatePlayback(at: now)
         }
         refreshPlaybackGlyph(at: now)
