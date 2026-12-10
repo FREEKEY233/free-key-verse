@@ -792,6 +792,7 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var externalScreensMenuItem: NSMenuItem?
     private var externalScreensButton: PlaybackButton?
     private var disabledExternalScreens: [NSNumber] = []
+    private var restoringExternalScreens = false
     private var restoreDisplaysHotKey: EventHotKeyRef?
     private var restoreDisplaysHandler: EventHandlerRef?
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1309,7 +1310,10 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        restoreDisplays()
+        restoreBuiltInScreen()
+        if !disabledExternalScreens.isEmpty {
+            _ = LyricsSetExternalScreensEnabled(disabledExternalScreens, true)
+        }
         if let restoreDisplaysHotKey { UnregisterEventHotKey(restoreDisplaysHotKey) }
         if let restoreDisplaysHandler { RemoveEventHandler(restoreDisplaysHandler) }
         timer?.invalidate()
@@ -1835,11 +1839,37 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func restoreDisplays() {
+        restoreBuiltInScreen()
+        beginExternalScreenRestore()
+        updateScreenControls()
+    }
+
+    private func restoreBuiltInScreen() {
         if let display = disabledBuiltInScreen, LyricsSetBuiltInScreenEnabled(display, true) {
             disabledBuiltInScreen = nil
         }
-        if !disabledExternalScreens.isEmpty, LyricsSetExternalScreensEnabled(disabledExternalScreens, true) {
-            disabledExternalScreens.removeAll()
+    }
+
+    private func beginExternalScreenRestore() {
+        guard !restoringExternalScreens, !disabledExternalScreens.isEmpty else { return }
+        restoringExternalScreens = true
+        attemptExternalScreenRestore(remaining: 4)
+    }
+
+    private func attemptExternalScreenRestore(remaining: Int) {
+        disabledExternalScreens.removeAll { CGDisplayIsOnline($0.uint32Value) == 1 }
+        if !disabledExternalScreens.isEmpty, remaining > 0 {
+            _ = LyricsSetExternalScreensEnabled(disabledExternalScreens, true)
+            disabledExternalScreens.removeAll { CGDisplayIsOnline($0.uint32Value) == 1 }
+        }
+        if disabledExternalScreens.isEmpty {
+            restoringExternalScreens = false
+        } else if remaining > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.attemptExternalScreenRestore(remaining: remaining - 1)
+            }
+        } else {
+            restoringExternalScreens = false
         }
         updateScreenControls()
     }
@@ -1858,7 +1888,8 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let restoring = !disabledExternalScreens.isEmpty
         let hasExternalScreen = !external.isEmpty
-        let externalTitle = restoring ? "打开外接屏" : (hasExternalScreen ? "关闭外接屏" : "未检测到外接屏")
+        let externalTitle = restoringExternalScreens ? "正在打开外接屏…" :
+            (restoring ? "打开外接屏" : (hasExternalScreen ? "关闭外接屏" : "未检测到外接屏"))
         let externalEnabled = !demo && LyricsCanSwitchBuiltInScreen()
             && (restoring || (hasExternalScreen && (online || restoreDisplaysHotKey != nil)))
         externalScreensMenuItem?.title = externalTitle
@@ -1903,17 +1934,20 @@ final class LyricsApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleExternalScreens() {
-        guard !demo else { return }
-        let restoring = !disabledExternalScreens.isEmpty
-        let displays = restoring ? disabledExternalScreens : LyricsExternalScreens()
-        guard !displays.isEmpty else { return }
-        let internalScreen = LyricsBuiltInScreen()
-        guard restoring || CGDisplayIsOnline(internalScreen) == 1 || restoreDisplaysHotKey != nil else { return }
-        guard LyricsSetExternalScreensEnabled(displays, restoring) else {
-            showMessage("外接屏未切换", "请确认外接屏仍连接到 Mac。")
+        guard !demo, !restoringExternalScreens else { return }
+        if !disabledExternalScreens.isEmpty {
+            beginExternalScreenRestore()
             return
         }
-        disabledExternalScreens = restoring ? [] : displays
+        let displays = LyricsExternalScreens()
+        guard !displays.isEmpty else { return }
+        let internalScreen = LyricsBuiltInScreen()
+        guard CGDisplayIsOnline(internalScreen) == 1 || restoreDisplaysHotKey != nil else { return }
+        guard LyricsSetExternalScreensEnabled(displays, false) else {
+            showMessage("未能关闭外接屏", "macOS 没有完成显示器切换。")
+            return
+        }
+        disabledExternalScreens = displays
         updateScreenControls()
     }
 
